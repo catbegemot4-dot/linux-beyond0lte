@@ -42,6 +42,26 @@
 #define AOR_BRIGHTEST	0x014
 #define MAX_BRIGHTNESS	255
 
+/*
+ * The registers stock's SET_BL sequence writes after its reset (gamma from the MTP, ELVSS, VINT, IRC, ACL, POC
+ * compensation), each from offset 0 over the bytes stock writes; this driver leaves them as the bootloader wrote them
+ * and only sets the AOR. A SWRESET puts them back to the DDI's defaults, so they are read at probe and written again
+ * after one. ACL on/off is written as DCS 55h and read as 56h.
+ */
+static const struct {
+	u8 rd, wr, len;
+} beyond0_snap_regs[] = {
+	{ 0xca, 0xca, 34 },	/* gamma */
+	{ 0xb5, 0xb5, 23 },	/* TSET, MPS, ELVSS */
+	{ 0xf4, 0xf4, 2 },	/* VGH, VINT */
+	{ 0xb8, 0xb8, 33 },	/* IRC, from 5 */
+	{ 0xb4, 0xb4, 16 },	/* ACL control, its dim frames at 0Fh */
+	{ 0x56, 0x55, 1 },	/* ACL on/off */
+	{ 0xeb, 0xeb, 18 },	/* POC compensation, at 05h and 0Ah */
+};
+#define SNAP_BYTES		(34 + 23 + 2 + 33 + 16 + 1 + 18)
+#define SNAP_MAX_LEN		34
+
 struct beyond0_panel {
 	struct drm_panel panel;
 	struct mipi_dsi_device *dsi;
@@ -62,6 +82,8 @@ struct beyond0_panel {
 	struct work_struct resync;
 	struct delayed_work hands_work;	/* the hands into side RAM ahead of the AOD */
 	unsigned int hands_tries;
+	u8 snap[SNAP_BYTES];	/* the bootloader's brightness registers, read at probe */
+	bool snap_ok;
 	struct notifier_block pm_nb;
 	u8 *side_buf;
 };
@@ -70,6 +92,11 @@ static unsigned int hands_early = 30;
 module_param(hands_early, uint, 0644);
 MODULE_PARM_DESC(hands_early, "s after probe (and after the panel wakes) the AOD hands go into side RAM in normal mode, "
 		 "between pictures, instead of at the first AOD's clock start (0: at the clock start)");
+
+static bool recover_swreset = true;
+module_param(recover_swreset, bool, 0644);
+MODULE_PARM_DESC(recover_swreset, "an init sequence again starts with a SWRESET (and the bootloader's brightness "
+		 "registers written back), if they could be read at probe");
 
 static unsigned int clock_resync = 300;
 module_param(clock_resync, uint, 0644);
@@ -414,15 +441,113 @@ static void beyond0_init_seq(struct beyond0_panel *bp, struct mipi_dsi_multi_con
 
 static void beyond0_hands_later(struct beyond0_panel *bp);
 
-/* SLEEP_IN, the init sequence again and DISPLAY_ON, as recover 2 does them (lpm_lock); side RAM is lost */
+/* at probe, between the bootloader's frames: each register read twice, kept only if both reads agree */
+static void beyond0_snapshot(struct beyond0_panel *bp)
+{
+	struct mipi_dsi_device *dsi = bp->dsi;
+	struct mipi_dsi_multi_context ctx = { .dsi = dsi };
+	unsigned int i, off = 0, good = 0;
+	u8 again[SNAP_MAX_LEN];
+	ssize_t r1, r2;
+
+	BUILD_BUG_ON(sizeof(bp->snap) != SNAP_BYTES);
+	key2_on(&ctx);
+	for (i = 0; !ctx.accum_err && i < ARRAY_SIZE(beyond0_snap_regs); i++) {
+		unsigned int len = beyond0_snap_regs[i].len;
+
+		r1 = mipi_dsi_dcs_read(dsi, beyond0_snap_regs[i].rd, bp->snap + off, len);
+		r2 = mipi_dsi_dcs_read(dsi, beyond0_snap_regs[i].rd, again, len);
+		if (r1 == len && r2 == len && !memcmp(bp->snap + off, again, len))
+			good++;
+		else
+			dev_warn(&dsi->dev, "snapshot: %02xh not read the same twice (%zd, %zd)\n",
+				 beyond0_snap_regs[i].rd, r1, r2);
+		off += len;
+	}
+	key2_off(&ctx);
+	bp->snap_ok = !ctx.accum_err && good == ARRAY_SIZE(beyond0_snap_regs);
+	dev_info(&dsi->dev, "snapshot of the bootloader's brightness registers: %u of %zu (%u bytes)%s\n", good,
+		 ARRAY_SIZE(beyond0_snap_regs), off, bp->snap_ok ? "" : "; an init sequence again does without a SWRESET");
+}
+
+/* after a SWRESET and the init sequence (lpm_lock) */
+static void beyond0_snap_restore(struct beyond0_panel *bp, struct mipi_dsi_multi_context *ctx)
+{
+	u8 buf[SNAP_MAX_LEN + 1];
+	unsigned int i, off = 0;
+
+	key1_on(ctx);
+	key2_on(ctx);
+	for (i = 0; i < ARRAY_SIZE(beyond0_snap_regs); i++) {
+		unsigned int len = beyond0_snap_regs[i].len;
+
+		buf[0] = beyond0_snap_regs[i].wr;
+		memcpy(buf + 1, bp->snap + off, len);
+		mipi_dsi_dcs_write_buffer_multi(ctx, buf, len + 1);
+		off += len;
+	}
+	mipi_dsi_dcs_write_seq_multi(ctx, 0xf7, 0x03);	/* gamma update */
+	key2_off(ctx);
+	key1_off(ctx);
+}
+
+/* whether the registers read back as the snapshot has them, frames held: the count that do, or a negative error */
+static int beyond0_snap_verify(struct beyond0_panel *bp, struct mipi_dsi_multi_context *ctx)
+{
+	struct mipi_dsi_device *dsi = bp->dsi;
+	unsigned int i, off = 0, same = 0;
+	u8 buf[SNAP_MAX_LEN];
+
+	if (ctx->accum_err)
+		return ctx->accum_err;
+	exynos9820_decon_hold_frames(dsi->host, true);
+	key2_on(ctx);
+	for (i = 0; !ctx->accum_err && i < ARRAY_SIZE(beyond0_snap_regs); i++) {
+		unsigned int len = beyond0_snap_regs[i].len;
+
+		if (mipi_dsi_dcs_read(dsi, beyond0_snap_regs[i].rd, buf, len) == len &&
+		    !memcmp(buf, bp->snap + off, len))
+			same++;
+		else
+			dev_warn(&dsi->dev, "snapshot: %02xh does not read back as written\n", beyond0_snap_regs[i].rd);
+		off += len;
+	}
+	key2_off(ctx);
+	exynos9820_decon_hold_frames(dsi->host, false);
+	return ctx->accum_err ?: same;
+}
+
+/*
+ * The init sequence again, as recover 2 does it (lpm_lock); side RAM is lost. INVOFF first: on 2026-11-28 the panel
+ * stayed colour-inverted through SLEEP_IN and the init sequence, until a reboot. Then a SWRESET where SLEEP_IN was,
+ * the nearest this panel has to the reset the bootloader gives it (no reset GPIO here), so that whatever reached
+ * the DDI's registers through a shifted packet goes too, and the bootloader's brightness registers after the init
+ * sequence. Without their snapshot: SLEEP_IN, as before.
+ */
 static void beyond0_reinit(struct beyond0_panel *bp, struct mipi_dsi_multi_context *ctx)
 {
+	bool reset = READ_ONCE(recover_swreset) && bp->snap_ok;
+
 	bp->hands_loaded = false;
 	key1_on(ctx);
-	mipi_dsi_dcs_enter_sleep_mode_multi(ctx);
+	mipi_dsi_dcs_write_seq_multi(ctx, MIPI_DCS_EXIT_INVERT_MODE);
+	if (reset)
+		mipi_dsi_dcs_soft_reset_multi(ctx);
+	else
+		mipi_dsi_dcs_enter_sleep_mode_multi(ctx);
 	key1_off(ctx);
 	mipi_dsi_msleep(ctx, 120);
 	beyond0_init_seq(bp, ctx);
+	if (reset) {
+		int same;
+
+		beyond0_snap_restore(bp, ctx);
+		same = beyond0_snap_verify(bp, ctx);
+		dev_info(&bp->dsi->dev, "init sequence again: INVOFF, SWRESET; the bootloader's brightness registers "
+			 "back, %d of %zu read back so: %d\n", same, ARRAY_SIZE(beyond0_snap_regs), ctx->accum_err);
+	} else {
+		dev_info(&bp->dsi->dev, "init sequence again: INVOFF, SLEEP_IN: %d\n", ctx->accum_err);
+	}
 	mipi_dsi_msleep(ctx, 34);
 	key1_on(ctx);
 	mipi_dsi_dcs_set_display_on_multi(ctx);
@@ -1019,6 +1144,7 @@ static int beyond0_probe(struct mipi_dsi_device *dsi)
 			dev_warn(dev, "mDNIe tables not written: %d\n", ctx.accum_err);
 	}
 	__beyond0_check(bp, "probe", false);
+	beyond0_snapshot(bp);
 	scoped_guard(mutex, &bp->lpm_lock)
 		beyond0_hands_later(bp);
 	return 0;
