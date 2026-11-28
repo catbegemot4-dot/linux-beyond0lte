@@ -630,6 +630,12 @@ static ssize_t lpm_store(struct device *dev, struct device_attribute *attr, cons
 	}
 	WRITE_ONCE(bp->lpm, nits);
 	exynos9820_decon_note_lpm(bp->dsi->host, nits);
+	/*
+	 * A frame of low power mode's 30 Hz first: right after the entry the panel answered past the turnaround
+	 * timeout (2026-11-28 02:00:59), at the entry before it in time.
+	 */
+	if (nits)
+		msleep(40);
 	beyond0_check(bp, nits ? "entering low power mode" : "leaving low power mode");
 	return len;
 }

@@ -93,6 +93,8 @@
 #define IDMA_IN_BASE_ADDR_Y		0x0040
 
 /* DSIM0 command FIFO */
+#define DSIM_TIMEOUT			0x0028
+#define DSIM_TIMEOUT_BTA		GENMASK(31, 16)	/* in escape clocks: 0xff (the vendor's) at boot */
 #define DSIM_PKTHDR			0x0058
 #define DSIM_PAYLOAD			0x005c
 #define DSIM_RXFIFO			0x0060
@@ -1576,6 +1578,69 @@ static ssize_t decon_dsi_rx(struct decon_kms *dk, u8 *buf, size_t len, u16 *err_
 	return got;
 }
 
+/*
+ * One read (dsi_lock): the largest answer allowed, then the request with the bus turned over, as the vendor does.
+ * On 2026-11-28 02:00:59, right after a low power mode entry, the panel answered 0Ah and 05h after the turnaround
+ * timeout (BTA_TOUT, the vendor's 0xff escape clocks): its answer to 0Ah was in the RX FIFO when 0Dh was read. A late
+ * answer can meet the next packet on the link. So the timeout is at its largest for a read, and after one the read
+ * waits here for a late answer, with the link still the read's (dsi_lock, and the frames held by the caller).
+ */
+static ssize_t decon_dsi_read_once(struct decon_kms *dk, const struct mipi_dsi_msg *msg,
+				   const struct mipi_dsi_packet *max, const struct mipi_dsi_packet *pkt,
+				   unsigned int *late_us)
+{
+	u8 cmd = msg->tx_len ? ((const u8 *)msg->tx_buf)[0] : 0;
+	unsigned int stale = 0;
+	u32 val, fifo;
+	u16 report;
+	ssize_t got;
+	ktime_t t0;
+	int ret;
+
+	*late_us = 0;
+	/* nothing left over from an earlier read, and the RX causes cleared */
+	while (!(readl(dk->dsim + DSIM_FIFOCTRL) & DSIM_EMPTY_RX) && stale < DSIM_RX_FIFO_DEPTH) {
+		readl(dk->dsim + DSIM_RXFIFO);
+		stale++;
+	}
+	if (stale)
+		dev_warn_ratelimited(dk->drm.dev, "DSI read %02x: %u stale words in the RX FIFO\n", cmd, stale);
+	writel(DSIM_INTSRC_RX, dk->dsim + DSIM_INTSRC);
+
+	ret = decon_dsi_send(dk, max, false);
+	if (!ret)
+		ret = decon_dsi_send(dk, pkt, true);
+	if (ret)
+		return ret;
+	ret = readl_poll_timeout(dk->dsim + DSIM_INTSRC, val,
+				 val & (DSIM_INTSRC_RX_DATA_DONE | DSIM_INTSRC_BTA_TOUT | DSIM_INTSRC_LPRX_TOUT),
+				 10, 100000);
+	if (!ret && !(val & DSIM_INTSRC_RX_DATA_DONE)) {
+		/* a timeout: the answer may still come, into the RX FIFO */
+		t0 = ktime_get();
+		if (!readl_poll_timeout(dk->dsim + DSIM_FIFOCTRL, fifo, !(fifo & DSIM_EMPTY_RX), 20, 10000)) {
+			/* the rest of a long answer is a few words behind its header */
+			readl_poll_timeout(dk->dsim + DSIM_INTSRC, val, val & DSIM_INTSRC_RX_DATA_DONE, 10, 1000);
+			*late_us = max_t(s64, 1, ktime_us_delta(ktime_get(), t0));
+			val |= DSIM_INTSRC_RX_DATA_DONE;
+		}
+	}
+	writel(val & DSIM_INTSRC_RX, dk->dsim + DSIM_INTSRC);
+	if (ret || !(val & DSIM_INTSRC_RX_DATA_DONE)) {
+		dev_warn_ratelimited(dk->drm.dev, "DSI read %02x: no answer (INTSRC 0x%08x)\n", cmd, val);
+		return ret ?: -ETIMEDOUT;
+	}
+	if (*late_us)
+		dev_warn_ratelimited(dk->drm.dev, "DSI read %02x: the answer came %u us after the turnaround timeout (INTSRC 0x%08x)\n",
+				     cmd, *late_us, val);
+	got = decon_dsi_rx(dk, msg->rx_buf, msg->rx_len, &report);
+	if (report || (val & (DSIM_INTSRC_RX_ECC | DSIM_INTSRC_RX_CRC)))
+		dev_warn_ratelimited(dk->drm.dev, "DSI read %02x: the panel reports errors 0x%04x (INTSRC 0x%08x)\n",
+				     cmd, report, val);
+	return got;
+}
+
+/* a read, and once more a frame later if no answer came at all (dsi_lock) */
 static ssize_t decon_dsi_read(struct decon_kms *dk, const struct mipi_dsi_msg *msg,
 			      const struct mipi_dsi_packet *pkt)
 {
@@ -1586,42 +1651,23 @@ static ssize_t decon_dsi_read(struct decon_kms *dk, const struct mipi_dsi_msg *m
 		.tx_len = 2,
 		.tx_buf = (u8 []){ msg->rx_len & 0xff, msg->rx_len >> 8 },
 	};
-	unsigned int stale = 0;
-	u32 val;
-	u16 report;
+	u32 tout = readl(dk->dsim + DSIM_TIMEOUT);
+	unsigned int late_us;
 	ssize_t got;
 	int ret;
 
-	/* nothing left over from an earlier read, and the RX causes cleared */
-	while (!(readl(dk->dsim + DSIM_FIFOCTRL) & DSIM_EMPTY_RX) && stale < DSIM_RX_FIFO_DEPTH) {
-		readl(dk->dsim + DSIM_RXFIFO);
-		stale++;
-	}
-	if (stale)
-		dev_warn_ratelimited(dk->drm.dev, "DSI read: %u stale words in the RX FIFO\n", stale);
-	writel(DSIM_INTSRC_RX, dk->dsim + DSIM_INTSRC);
-
-	/* as the vendor does: the largest answer allowed, then the request with the bus turned over */
 	ret = mipi_dsi_create_packet(&max, &mmsg);
-	if (!ret)
-		ret = decon_dsi_send(dk, &max, false);
-	if (!ret)
-		ret = decon_dsi_send(dk, pkt, true);
 	if (ret)
 		return ret;
-	ret = readl_poll_timeout(dk->dsim + DSIM_INTSRC, val,
-				 val & (DSIM_INTSRC_RX_DATA_DONE | DSIM_INTSRC_BTA_TOUT | DSIM_INTSRC_LPRX_TOUT),
-				 10, 100000);
-	writel(val & DSIM_INTSRC_RX, dk->dsim + DSIM_INTSRC);
-	if (ret || !(val & DSIM_INTSRC_RX_DATA_DONE)) {
-		dev_warn_ratelimited(dk->drm.dev, "DSI read %02x: no answer (INTSRC 0x%08x)\n",
-				     msg->tx_len ? ((const u8 *)msg->tx_buf)[0] : 0, val);
-		return ret ?: -ETIMEDOUT;
+	writel(tout | DSIM_TIMEOUT_BTA, dk->dsim + DSIM_TIMEOUT);
+	got = decon_dsi_read_once(dk, msg, &max, pkt, &late_us);
+	if (got == -ETIMEDOUT) {
+		usleep_range(20000, 25000);
+		got = decon_dsi_read_once(dk, msg, &max, pkt, &late_us);
+		dev_warn_ratelimited(dk->drm.dev, "DSI read %02x: once more: %zd\n",
+				     msg->tx_len ? ((const u8 *)msg->tx_buf)[0] : 0, got);
 	}
-	got = decon_dsi_rx(dk, msg->rx_buf, msg->rx_len, &report);
-	if (report || (val & (DSIM_INTSRC_RX_ECC | DSIM_INTSRC_RX_CRC)))
-		dev_warn_ratelimited(dk->drm.dev, "DSI read %02x: the panel reports errors 0x%04x (INTSRC 0x%08x)\n",
-				     msg->tx_len ? ((const u8 *)msg->tx_buf)[0] : 0, report, val);
+	writel(tout, dk->dsim + DSIM_TIMEOUT);
 	return got;
 }
 
