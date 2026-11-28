@@ -161,6 +161,7 @@ struct decon_kms {
 	struct delayed_work stall_work;
 	struct workqueue_struct *wq;	/* unbound (11-19: a per-CPU pool died) and frozen across system sleep */
 	bool fault_lost_unmask;		/* the fault test: the next re-arm is not written */
+	bool fault_skip_te_on;		/* the fault test: step 2 does not switch the panel's TE on */
 	/* what the panel said about itself, for the report, and how it brings its TE back (recover_lock) */
 	unsigned int panel_lpm;
 	struct mutex recover_lock;
@@ -1336,8 +1337,12 @@ static void decon_stall_work(struct work_struct *work)
 		decon_rearm(dk, false);
 		break;
 	case 2:
-		if (!te)
+		if (!te && READ_ONCE(dk->fault_skip_te_on)) {
+			WRITE_ONCE(dk->fault_skip_te_on, false);
+			dev_warn(dk->drm.dev, "fault test: the panel's TE is not switched on in this step\n");
+		} else if (!te) {
 			decon_panel_recover(dk, 1);
+		}
 		decon_rearm(dk, true);
 		break;
 	case 3:
@@ -1393,8 +1398,12 @@ static int decon_fault_set(const char *val, const struct kernel_param *kp)
 		dev_warn(dk->drm.dev, "fault test: the next re-arm of the TE trigger will not be written\n");
 		return 0;
 	case 2:
+	case 3:
+		/* 3: as 2, and step 2 leaves the TE off, so that step 3's init sequence is what heals (01:25 at boot) */
+		WRITE_ONCE(dk->fault_skip_te_on, f == 3);
 		ret = decon_panel_recover(dk, 0);
-		dev_warn(dk->drm.dev, "fault test: the panel's TE off: %d\n", ret);
+		dev_warn(dk->drm.dev, "fault test: the panel's TE off%s: %d\n",
+			 f == 3 ? ", and not on again in step 2" : "", ret);
 		return ret;
 	default:
 		return -EINVAL;
@@ -1411,7 +1420,8 @@ static const struct kernel_param_ops decon_fault_ops = {
 	.get = decon_fault_get,
 };
 module_param_cb(fault, &decon_fault_ops, NULL, 0644);
-MODULE_PARM_DESC(fault, "test the frame watchdog: 1 loses the next trigger re-arm, 2 stops the panel's TE");
+MODULE_PARM_DESC(fault, "test the frame watchdog: 1 loses the next trigger re-arm, 2 stops the panel's TE, "
+		 "3 stops it so that only the init sequence brings it back");
 
 static int dsim_wait_clear(struct decon_kms *dk, u32 bits)
 {

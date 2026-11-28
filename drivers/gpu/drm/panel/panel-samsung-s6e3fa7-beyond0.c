@@ -54,6 +54,7 @@ struct beyond0_panel {
 	const struct firmware *hands;
 	bool hands_loaded;	/* in the DDI's side RAM since the last SLEEP_IN */
 	bool clock_on;
+	bool recover_restored;	/* a recover put this AOD back into low power mode once; cleared by leaving it */
 	bool clock_24h;
 	u16 clock_x, clock_y;
 	int clock_utcoff;	/* local time minus UTC, s */
@@ -422,6 +423,7 @@ static int beyond0_unprepare(struct drm_panel *panel)
 		WRITE_ONCE(bp->clock_on, false);
 		exynos9820_decon_note_lpm(bp->dsi->host, 0);
 	}
+	bp->recover_restored = false;
 	/* stock reloads side RAM after every power-off; this panel keeps power, but SLEEP_IN may not keep it */
 	bp->hands_loaded = false;
 	/* exit-seq */
@@ -512,6 +514,7 @@ static ssize_t lpm_store(struct device *dev, struct device_attribute *attr, cons
 		beyond0_lpm_exit(&ctx);
 		beyond0_set_aor(&ctx, backlight_get_brightness(bp->bl));
 		WRITE_ONCE(bp->clock_on, false);
+		bp->recover_restored = false;
 	}
 	if (ctx.accum_err)
 		return ctx.accum_err;
@@ -659,10 +662,51 @@ static int beyond0_pm_notify(struct notifier_block *nb, unsigned long event, voi
  * sequence, out of low power mode (the shell's next AOD enters it again; until then the AOD shows at the backlight's
  * level, and the panel's clock is off). 0 is the fault test: TE off (exynos9820-decon-kms fault=2).
  */
+/*
+ * After the init sequence again in low power mode, the panel back in it, at the same nits, with its clock: the shell
+ * still shows the AOD, and writes neither again before it wakes (2026-11-28 01:25: the first AOD of a boot, TE gone
+ * after the hands upload, healed by the init sequence, then lit in normal mode with no hands until the wake). Once
+ * per AOD: should the stall come back after it, the next recover leaves the panel in normal mode, which shows.
+ */
+static void beyond0_recover_lpm(struct beyond0_panel *bp, struct mipi_dsi_multi_context *ctx, unsigned int nits,
+				bool clock)
+{
+	unsigned int i;
+
+	if (bp->recover_restored) {
+		dev_warn(&bp->dsi->dev, "recover: stays out of low power mode (it was put back once in this AOD)\n");
+		return;
+	}
+	for (i = 0; i < ARRAY_SIZE(beyond0_lpm) && beyond0_lpm[i].nits != nits; i++)
+		;
+	if (i == ARRAY_SIZE(beyond0_lpm))
+		return;
+	bp->recover_restored = true;
+	beyond0_lpm_enter(ctx, i);
+	if (ctx->accum_err)
+		return;
+	WRITE_ONCE(bp->lpm, nits);
+	exynos9820_decon_note_lpm(bp->dsi->host, nits);
+	if (clock && bp->hands) {
+		beyond0_side_ram(bp, ctx, 0x01, bp->hands->data, HANDS_SIZE);
+		if (!ctx->accum_err) {
+			bp->hands_loaded = true;
+			beyond0_clock_set(bp, ctx);
+			beyond0_self_move(bp, ctx, self_move);
+		}
+		if (!ctx->accum_err)
+			WRITE_ONCE(bp->clock_on, true);
+	}
+	dev_info(&bp->dsi->dev, "recover: back in low power mode at %u nits, clock %s: %d\n", nits,
+		 READ_ONCE(bp->clock_on) ? "on" : "off", ctx->accum_err);
+}
+
 static int beyond0_recover(void *priv, unsigned int level)
 {
 	struct beyond0_panel *bp = priv;
 	struct mipi_dsi_multi_context ctx = { .dsi = bp->dsi };
+	unsigned int nits;
+	bool clock;
 
 	guard(mutex)(&bp->lpm_lock);
 	if (bp->asleep)
@@ -679,6 +723,8 @@ static int beyond0_recover(void *priv, unsigned int level)
 		key1_off(&ctx);
 		break;
 	default:
+		nits = bp->lpm;
+		clock = bp->clock_on;
 		if (bp->lpm) {
 			beyond0_lpm_exit(&ctx);
 			WRITE_ONCE(bp->lpm, 0);
@@ -695,6 +741,8 @@ static int beyond0_recover(void *priv, unsigned int level)
 		key1_on(&ctx);
 		mipi_dsi_dcs_set_display_on_multi(&ctx);
 		key1_off(&ctx);
+		if (nits && !ctx.accum_err)
+			beyond0_recover_lpm(bp, &ctx, nits, clock);
 		break;
 	}
 	dev_info(&bp->dsi->dev, "recover %u: %d\n", level, ctx.accum_err);
