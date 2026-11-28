@@ -20,29 +20,39 @@ The source of the kernel each VibeOS release ships for the Galaxy S10e is tagged
 what that release's build took from it:
 
 - `vibeos-0.1.4.3`: VibeOS 0.1.4.3, kernel release `7.2.15-s10e` (a branch off the 2026-11-12 state of `main`).
-- `vibeos-0.1.5`: VibeOS 0.1.5, kernel release `7.2.15-s10e-2`, which `main` contains.
+- `vibeos-0.1.5`: VibeOS 0.1.5, kernel release `7.2.15-s10e-2`.
+- `vibeos-0.1.6`: VibeOS 0.1.6, kernel release `7.2.15-s10e-2` with the display modules of the update below,
+  which `main` contains.
 
 New in this version
 ===================
 
-* **TV through a USB-C dock: the picture comes up by itself.** Right after the first link training the dock
-  asks for the USB host role and resets its DP-to-HDMI converter for it, which drops the link while the stream
-  runs (DPCD 0x202 = 0x00). Nothing in DRM changed, so nothing trained it again, and the TV said "no signal".
-  After an IRQ_HPD, or HPD coming back high, the DP driver now reads the sink's link status and trains a link
-  that lost its lock again where it is, with the stream left running (about 20 ms).
-* **TV after a sleep:** a system sleep powered DECON2 and the DP link down without the driver knowing. The
-  DECON's system sleep ops now stop both before the SysMMU suspends and start them again on resume, in the same
-  mode and buffer, with the link trained again. Not yet tried on a wake with a TV attached.
-* **No grey noise on the panel after the screen goes off:** every system suspend force-suspends the display's
-  SysMMU into bypass, and a frame the TE trigger started in that window fetched the IOVAs as physical
-  addresses. The panel then showed that noise until the power key. The trigger now stays masked from before the
-  SysMMU suspends until after it resumes.
-* **Sensor hub:** an IIO read during the hub's removal no longer queues work on a hub being freed. That work
-  oopsed on a kworker, the kworker's pool stopped running anything, and the vibration motor's stop with it.
-  Not yet run on the phone.
+The display's stall recovery. Everything below except the last point was tried on the phone on 2026-11-28,
+awake and in the AOD, with real stalls and with faults injected through `exynos9820-decon-kms.fault`.
 
-The previous update, with 4:3 photos on the wide camera, video seeking and the charger's backoff, is commit
-cc3cd553 in this branch's history.
+* **The picture comes back after a display stall.** Now and then DECON started no frame again after a command
+  to the panel, most often at the first AOD of a boot, and the screen stayed black until a reboot. A frame
+  watchdog now sees frames wanted and none started, and recovers in steps: the TE trigger armed again, the
+  panel's TE switched on again, then the panel's init sequence again: INVOFF, SWRESET, and the brightness
+  registers as the bootloader left them, read back to check (`panel-samsung-s6e3fa7-beyond0.recover_swreset`,
+  on). On the phone a stall that came by itself healed at the third step, and an injected one was gone 1.8 s
+  after it was seen, with the brightness and colours unchanged.
+* **The panel's state is read back over DSI** (power mode 0Ah, display mode 0Dh, the error count 05h) after each
+  change of low power mode, each clock start and each recovery, and logged. The panel sometimes answers a read
+  after DECON's turnaround timeout; that late answer is now waited for and read (tested at the desk against a
+  stand-in DSIM; no late answer came during the phone's tests).
+* **A stuck DSI packet no longer reaches the panel half sent:** after a command timeout DECON's command FIFOs are
+  emptied and the link counts as dirty, and the next upload to the panel's side RAM runs the init sequence first.
+  On the phone, with a stuck packet injected before an AOD, the init sequence ran, all seven brightness registers
+  read back, and the AOD clock came up as usual.
+* **The AOD's clock hands go into the panel's side RAM before the first AOD:** in normal mode, between frames,
+  30 s after the panel comes up (`hands_early`; 0 restores the old behaviour), not at the first AOD's clock start,
+  where the upload met the stall above. A first AOD before that waits for the upload, between frames.
+* **Back into the AOD after a recovery in it**, at the same level and with the clock running: in the code, not
+  yet run with a stall in the AOD on this version.
+
+The previous update, with the TV through a USB-C dock and no grey noise after the screen goes off, is commit
+e4852ec3 (`vibeos-0.1.5`) in this branch's history.
 
 What works
 ==========
@@ -76,6 +86,13 @@ the SoC's own sleep state (s2idle keeps the SoC's rails up, so the phone still d
 from Android's standby), CPU idle states beyond WFI (C2 hangs the SoC), the display link's power-down in the
 AOD (Samsung's DOZE_SUSPEND), MFC encode, fast (10 V) wireless charging and Wireless PowerShare. The charger's BC1.2
 limits are checked on a PC port only.
+
+Known issues
+============
+
+* One kernel panic in a resume from s2idle so far (2026-11-28): "stack-protector: Kernel stack is corrupted in:
+  __schedule" on a big core, right after userspace was thawed; `panic=10` restarted the phone. The cause is not
+  known yet.
 
 Installing it
 =============
@@ -113,7 +130,8 @@ On top of chiffathefox's Exynos 9820 tree (clocks, pinctrl, UFS, ACPM, the PMIC,
   colour tables (Samsung's "Natural" mode: the bootloader leaves a violet-tinted one); simpledrm reports a DSI connector
   so the shell treats the panel as built-in. Panel self-refresh (`exynos9820-decon-kms.psr`, on by default): the TE
   trigger starts a frame only when the picture has changed, so a still screen or the AOD clock costs no frames
-  between updates.
+  between updates. A frame watchdog brings the picture back after a stall, and the panel's state is read back
+  over DSI after each change of low power mode (see "New in this version").
 * **Always On Display:** the panel driver's `lpm` (sysfs: 0, or 2, 10, 30 or 60 nit) puts the S6E3FA7 in Samsung's
   HLPM, where it refreshes from its own memory at a low rate and voltage; `self_clock` (`analog X Y UTCOFF [12|24]`,
   `off`, `reload`) starts the panel's own analog clock there: it draws hour and minute hands over its frame memory and
