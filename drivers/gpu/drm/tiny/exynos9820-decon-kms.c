@@ -35,6 +35,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/seq_file.h>
+#include <linux/workqueue.h>
 
 #include <drm/clients/drm_client_setup.h>
 #include <drm/drm_atomic_helper.h>
@@ -139,12 +140,32 @@ struct decon_kms {
 	unsigned int trig_frames;
 	bool trig_vblank;
 	bool trig_masked;
-	/* the panel's command sequence under way: no frame starts (trig_lock) */
-	bool trig_held;
+	/* the panel's command sequences under way, nested: no frame starts while not 0 (trig_lock) */
+	unsigned int trig_held;
+	ktime_t held_at;		/* when the outermost one began */
 	/* system sleep, the SysMMU in bypass: no frame starts (trig_lock; decon_pm_suspend) */
 	bool sleeping;
 	/* frame interrupts that came anyway, since the hold took effect (trig_lock) */
 	unsigned int held_frames;
+
+	/*
+	 * The frame watchdog (trig_lock). Frames wanted, nothing holding them back, and still no FRAME_START: on
+	 * 2026-11-27 the first AOD after a boot left DECON starting none (one "vblank wait timed out", then a black
+	 * screen until a reboot, with the shell waiting for a page flip for ever). stall_work reports what the trigger
+	 * and the panel's TE do, and brings the frames back; see decon_stall_work().
+	 */
+	ktime_t armed_at;		/* the trigger last let frames start */
+	ktime_t frame_at;		/* the last FRAME_START */
+	ktime_t stalled_at;		/* when the stall being healed was seen */
+	unsigned int heal_step;		/* 0: no stall; else the next step of decon_stall_work() */
+	struct delayed_work stall_work;
+	struct workqueue_struct *wq;	/* unbound (11-19: a per-CPU pool died) and frozen across system sleep */
+	bool fault_lost_unmask;		/* the fault test: the next re-arm is not written */
+	/* what the panel said about itself, for the report, and how it brings its TE back (recover_lock) */
+	unsigned int panel_lpm;
+	struct mutex recover_lock;
+	int (*panel_recover)(void *priv, unsigned int level);
+	void *panel_priv;
 
 	struct mipi_dsi_host dsi_host;
 	struct mutex dsi_lock;		/* one packet in the FIFO at a time */
@@ -162,6 +183,13 @@ static bool psr = true;
 module_param(psr, bool, 0644);
 MODULE_PARM_DESC(psr, "send frames only when the picture changes (default: 1)");
 
+/* frames wanted and none started for this long is a stall; TE is 60 Hz, 30 Hz at the slowest in low power mode */
+#define STALL_MS		500
+/* the panel's longest held sequence is a side RAM upload, ~30 ms; one still held after this was never let go */
+#define HOLD_MAX_MS		2000
+/* once every step failed, they start over this often */
+#define STALL_RETRY_MS		5000
+
 static inline struct decon_kms *to_decon(struct drm_device *drm)
 {
 	return container_of(drm, struct decon_kms, drm);
@@ -170,6 +198,33 @@ static inline struct decon_kms *to_decon(struct drm_device *drm)
 static void rmw(void __iomem *base, u32 reg, u32 mask, u32 val)
 {
 	writel((readl(base + reg) & ~mask) | (val & mask), base + reg);
+}
+
+/* trig_lock held: no TE starts a frame */
+static void decon_mask(struct decon_kms *dk)
+{
+	rmw(dk->decon, DECON_HW_SW_TRIG_CONTROL, DECON_HW_TRIG_MASK_DECON, DECON_HW_TRIG_MASK_DECON);
+	dk->trig_masked = true;
+}
+
+/* trig_lock held: each TE starts a frame again */
+static void decon_unmask(struct decon_kms *dk)
+{
+	if (unlikely(dk->fault_lost_unmask)) {
+		dk->fault_lost_unmask = false;
+		dev_warn(dk->drm.dev, "fault test: this re-arm of the TE trigger is not written\n");
+	} else {
+		rmw(dk->decon, DECON_HW_SW_TRIG_CONTROL, DECON_HW_TRIG_MASK_DECON, 0);
+	}
+	dk->trig_masked = false;
+	dk->armed_at = ktime_get();
+}
+
+/* trig_lock held: frames are wanted, or soon will be: the watchdog looks at them */
+static void decon_watch(struct decon_kms *dk)
+{
+	if (!delayed_work_pending(&dk->stall_work))
+		mod_delayed_work(dk->wq, &dk->stall_work, msecs_to_jiffies(STALL_MS));
 }
 
 /*
@@ -184,11 +239,9 @@ static void decon_trig_kick(struct decon_kms *dk, unsigned int frames)
 
 	spin_lock_irqsave(&dk->trig_lock, flags);
 	dk->trig_frames = max(dk->trig_frames, frames);
-	if (dk->trig_masked && !dk->trig_held && !dk->sleeping) {
-		rmw(dk->decon, DECON_HW_SW_TRIG_CONTROL,
-		    DECON_HW_TRIG_MASK_DECON, 0);
-		dk->trig_masked = false;
-	}
+	if (dk->trig_masked && !dk->trig_held && !dk->sleeping)
+		decon_unmask(dk);
+	decon_watch(dk);
 	spin_unlock_irqrestore(&dk->trig_lock, flags);
 }
 
@@ -200,11 +253,8 @@ static void decon_trig_idle(struct decon_kms *dk)
 		dk->trig_frames--;
 	if (READ_ONCE(psr) && !dk->trig_frames && !dk->trig_vblank &&
 	    !dk->trig_masked &&
-	    !readl(dk->decon + DECON_SHADOW_REG_UPDATE_REQ)) {
-		rmw(dk->decon, DECON_HW_SW_TRIG_CONTROL,
-		    DECON_HW_TRIG_MASK_DECON, DECON_HW_TRIG_MASK_DECON);
-		dk->trig_masked = true;
-	}
+	    !readl(dk->decon + DECON_SHADOW_REG_UPDATE_REQ))
+		decon_mask(dk);
 	spin_unlock(&dk->trig_lock);
 }
 
@@ -906,6 +956,7 @@ static irqreturn_t decon_irq(int irq, void *data)
 	decon_check_errors(dk, "at a frame start");
 
 	spin_lock(&dk->trig_lock);
+	dk->frame_at = ktime_get();
 	if (dk->trig_held)
 		dk->held_frames++;
 	spin_unlock(&dk->trig_lock);
@@ -1076,18 +1127,29 @@ unsigned int exynos9820_decon_hold_frames(struct mipi_dsi_host *host, bool hold)
 	bool running;
 
 	spin_lock_irqsave(&dk->trig_lock, flags);
-	dk->trig_held = hold;
 	frames = dk->held_frames;
-	dk->held_frames = 0;
-	if (hold && !dk->trig_masked) {
-		rmw(dk->decon, DECON_HW_SW_TRIG_CONTROL,
-		    DECON_HW_TRIG_MASK_DECON, DECON_HW_TRIG_MASK_DECON);
-		dk->trig_masked = true;
-	} else if (!hold && dk->trig_masked && !dk->sleeping &&
-		   (dk->trig_frames || dk->trig_vblank || !READ_ONCE(psr))) {
-		rmw(dk->decon, DECON_HW_SW_TRIG_CONTROL,
-		    DECON_HW_TRIG_MASK_DECON, 0);
-		dk->trig_masked = false;
+	if (hold) {
+		if (!dk->trig_held++) {
+			dk->held_at = ktime_get();
+			dk->held_frames = 0;
+			frames = 0;
+			if (!dk->trig_masked)
+				decon_mask(dk);
+		}
+	} else if (WARN_ON_ONCE(!dk->trig_held)) {
+		frames = 0;
+	} else if (!--dk->trig_held) {
+		dk->held_frames = 0;
+		/*
+		 * Letting go always starts frames again, two as after an update, whatever was wanted meanwhile: a
+		 * commit that landed in the hold may have been counted off by a frame that got in, and on 2026-11-27
+		 * the frames never came back after the first AOD's side RAM upload. Two frames of the same picture cost
+		 * the link ~33 ms; the trigger then masks itself again once nothing wants more.
+		 */
+		dk->trig_frames = max(dk->trig_frames, 2u);
+		if (dk->trig_masked && !dk->sleeping)
+			decon_unmask(dk);
+		decon_watch(dk);
 	}
 	spin_unlock_irqrestore(&dk->trig_lock, flags);
 
@@ -1096,6 +1158,8 @@ unsigned int exynos9820_decon_hold_frames(struct mipi_dsi_host *host, bool hold)
 		return frames;
 	}
 
+	if (READ_ONCE(dk->trig_held) > 1)
+		return 0;
 	decon_check_errors(dk, "before a held sequence");
 	if (read_poll_timeout(decon_frame_running, running, !running, 100, 50000, false, dk))
 		dev_warn_ratelimited(dk->drm.dev, "a frame did not end in 50 ms\n");
@@ -1106,6 +1170,248 @@ unsigned int exynos9820_decon_hold_frames(struct mipi_dsi_host *host, bool hold)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(exynos9820_decon_hold_frames);
+
+/**
+ * exynos9820_decon_note_lpm - what the panel's low power mode is now, for the stall report
+ * @host: the panel's DSI host
+ * @nits: 0 for the normal mode, else the low power mode's level
+ */
+void exynos9820_decon_note_lpm(struct mipi_dsi_host *host, unsigned int nits)
+{
+	struct decon_kms *dk = container_of(host, struct decon_kms, dsi_host);
+
+	WRITE_ONCE(dk->panel_lpm, nits);
+}
+EXPORT_SYMBOL_GPL(exynos9820_decon_note_lpm);
+
+/**
+ * exynos9820_decon_set_recover - how the panel brings its TE back, when the frame watchdog finds it quiet
+ * @host: the panel's DSI host
+ * @recover: called with a level (0: the fault test, stop TE; 1: TE on again; 2: the panel's whole init sequence),
+ *	     from process context; NULL when the panel goes away (it then waits for a call under way)
+ * @priv: for @recover
+ */
+void exynos9820_decon_set_recover(struct mipi_dsi_host *host, int (*recover)(void *priv, unsigned int level),
+				  void *priv)
+{
+	struct decon_kms *dk = container_of(host, struct decon_kms, dsi_host);
+
+	guard(mutex)(&dk->recover_lock);
+	dk->panel_recover = recover;
+	dk->panel_priv = priv;
+}
+EXPORT_SYMBOL_GPL(exynos9820_decon_set_recover);
+
+static int decon_panel_recover(struct decon_kms *dk, unsigned int level)
+{
+	guard(mutex)(&dk->recover_lock);
+	return dk->panel_recover ? dk->panel_recover(dk->panel_priv, level) : -ENODEV;
+}
+
+/*
+ * The stall report: everything that says which side stopped, read the way the handover reads it (no FIFO port).
+ * Returns whether the panel's TE counter moved in 50 ms.
+ */
+static bool decon_stall_report(struct decon_kms *dk, unsigned int step, s64 ms)
+{
+	u32 te0, te1, fc0, fc1, trig, shadow, pend, fifo;
+	unsigned int frames, held;
+	bool vblank, masked, idle;
+	unsigned long flags;
+
+	te0 = readl(dk->decon + DECON_HW_TE_CNT);
+	fc0 = readl(dk->decon + DECON_FRAME_COUNT);
+	msleep(50);
+	te1 = readl(dk->decon + DECON_HW_TE_CNT);
+	fc1 = readl(dk->decon + DECON_FRAME_COUNT);
+	trig = readl(dk->decon + DECON_HW_SW_TRIG_CONTROL);
+	shadow = readl(dk->decon + DECON_SHADOW_REG_UPDATE_REQ);
+	pend = readl(dk->decon + DECON_INTERRUPT_PENDING);
+	idle = readl(dk->decon + DECON_GLOBAL_CONTROL) & DECON_GC_IDLE_STATUS;
+	fifo = readl(dk->dsim + DSIM_FIFOCTRL);
+
+	spin_lock_irqsave(&dk->trig_lock, flags);
+	frames = dk->trig_frames;
+	vblank = dk->trig_vblank;
+	masked = dk->trig_masked;
+	held = dk->trig_held;
+	spin_unlock_irqrestore(&dk->trig_lock, flags);
+
+	dev_warn(dk->drm.dev,
+		 "no frame for %lld ms with frames wanted (step %u): TE %08x -> %08x in 50 ms (%s), frame count %08x -> %08x (%s), trigger %08x (%s, driver: %s), shadow %08x, %s, pending %08x, DSIM FIFO %08x; wanted: frames %u, vblank %d, psr %d; held %u; panel lpm %u\n",
+		 ms, step, te0, te1, te0 != te1 ? "the panel sends TE" : "NO TE from the panel",
+		 fc0, fc1, fc0 != fc1 ? "frames run, no FRAME_START seen" : "no frames",
+		 trig, trig & DECON_HW_TRIG_MASK_DECON ? "masked" : "unmasked", masked ? "masked" : "unmasked",
+		 shadow, idle ? "idle" : "busy", pend, fifo, frames, vblank, READ_ONCE(psr), held,
+		 READ_ONCE(dk->panel_lpm));
+	decon_check_errors(dk, "in a stall");
+	return te0 != te1;
+}
+
+/* the trigger masked and let go again, as the hardware sees it, whatever the driver thought it was */
+static void decon_rearm(struct decon_kms *dk, bool shadow)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&dk->trig_lock, flags);
+	decon_mask(dk);
+	if (shadow)
+		writel(DECON_SHADOW_GLOBAL | BIT(dk->win), dk->decon + DECON_SHADOW_REG_UPDATE_REQ);
+	if (!dk->trig_held && !dk->sleeping)
+		decon_unmask(dk);
+	spin_unlock_irqrestore(&dk->trig_lock, flags);
+}
+
+/*
+ * Frames wanted (an update, a vblank reference, psr=0), nothing holding them back, and no FRAME_START for STALL_MS:
+ * reported (decon_stall_report: whether the panel's TE moves says which side stopped), then healed a step at a time,
+ * STALL_MS apart, until a frame starts:
+ *   1. the trigger masked and let go again (a re-arm that did not reach the hardware);
+ *   2. no TE: the panel's TE on again; then the trigger again, with a fresh shadow update request;
+ *   3. no TE: the panel's whole init sequence (it leaves its low power mode); then the trigger again;
+ *   4. the frames wanted are dropped and pending vblank events completed without a frame, so the compositor goes on
+ *      (it was waiting for a page flip for ever); its next update starts the watch over.
+ * Until a frame starts, the steps go on in that order, every STALL_RETRY_MS after the fourth, each reported until then
+ * and once a minute after. A hold that was never let go is let go first. "frames are back" says after which step.
+ */
+static void decon_stall_work(struct work_struct *work)
+{
+	struct decon_kms *dk = container_of(to_delayed_work(work), struct decon_kms, stall_work);
+	unsigned int step, next_ms = STALL_MS;
+	ktime_t now = ktime_get(), last;
+	unsigned long flags;
+	bool want, te;
+	u32 te0;
+	s64 ms;
+
+	spin_lock_irqsave(&dk->trig_lock, flags);
+	if (dk->heal_step && ktime_after(dk->frame_at, dk->stalled_at)) {
+		dev_info(dk->drm.dev, "frames are back, %lld ms after the stall was seen, after step %u\n",
+			 ktime_ms_delta(dk->frame_at, dk->stalled_at), dk->heal_step);
+		dk->heal_step = 0;
+	}
+	if (dk->trig_held && ktime_ms_delta(now, dk->held_at) > HOLD_MAX_MS) {
+		dev_warn(dk->drm.dev, "a held sequence (%u deep) was not let go in %lld ms: let go\n",
+			 dk->trig_held, ktime_ms_delta(now, dk->held_at));
+		dk->trig_held = 0;
+		dk->trig_frames = max(dk->trig_frames, 2u);
+		if (!dk->sleeping)
+			decon_unmask(dk);
+	}
+	want = dk->trig_frames || dk->trig_vblank || !READ_ONCE(psr);
+	if (!want || dk->trig_held || dk->sleeping) {
+		/*
+		 * The next update, vblank reference, release or resume watches again; a hold is watched until let go.
+		 * A stall being healed stays one until a frame starts: its steps go on with the next update.
+		 */
+		if (want && dk->trig_held)
+			decon_watch(dk);
+		spin_unlock_irqrestore(&dk->trig_lock, flags);
+		return;
+	}
+	last = ktime_after(dk->frame_at, dk->armed_at) ? dk->frame_at : dk->armed_at;
+	if (ktime_ms_delta(now, last) < STALL_MS) {
+		mod_delayed_work(dk->wq, &dk->stall_work,
+				 msecs_to_jiffies(STALL_MS - ktime_ms_delta(now, last) + 1));
+		spin_unlock_irqrestore(&dk->trig_lock, flags);
+		return;
+	}
+	if (!dk->heal_step)
+		dk->stalled_at = now;
+	step = ++dk->heal_step;
+	ms = ktime_ms_delta(now, dk->frame_at);
+	spin_unlock_irqrestore(&dk->trig_lock, flags);
+
+	/* steps 1-4 each reported; after that the cycle every STALL_RETRY_MS, reported once a minute */
+	if (step <= 4 || !((step - 5) % (4 * 60000 / (STALL_RETRY_MS + 3 * STALL_MS)))) {
+		te = decon_stall_report(dk, step, ms);
+	} else {
+		te0 = readl(dk->decon + DECON_HW_TE_CNT);
+		msleep(50);
+		te = te0 != readl(dk->decon + DECON_HW_TE_CNT);
+	}
+
+	switch ((step - 1) % 4 + 1) {
+	case 1:
+		decon_rearm(dk, false);
+		break;
+	case 2:
+		if (!te)
+			decon_panel_recover(dk, 1);
+		decon_rearm(dk, true);
+		break;
+	case 3:
+		if (!te)
+			dev_warn(dk->drm.dev, "the panel's init sequence again: %d\n", decon_panel_recover(dk, 2));
+		decon_rearm(dk, true);
+		break;
+	default:
+		if (step == 4)
+			dev_warn(dk->drm.dev, "still no frame: the frames wanted are dropped, vblank events completed\n");
+		spin_lock_irqsave(&dk->trig_lock, flags);
+		dk->trig_frames = 0;
+		spin_unlock_irqrestore(&dk->trig_lock, flags);
+		local_irq_save(flags);
+		drm_crtc_handle_vblank(&dk->pipe.crtc);
+		local_irq_restore(flags);
+		next_ms = STALL_RETRY_MS;
+		break;
+	}
+	mod_delayed_work(dk->wq, &dk->stall_work, msecs_to_jiffies(next_ms));
+}
+
+/*
+ * fault: tests of the frame watchdog, on the phone, with someone watching the screen. 1: the next re-arm of the TE
+ * trigger is not written (the driver thinks it is unmasked, as on 2026-11-27 if the trigger side failed); 2: the
+ * panel stops its TE (as if the panel side failed). The watchdog should report the stall within STALL_MS of the next
+ * update and bring the frames back ("frames are back"). Reads back 0.
+ */
+static struct decon_kms *decon_one;
+static DEFINE_MUTEX(decon_one_lock);
+
+static int decon_fault_set(const char *val, const struct kernel_param *kp)
+{
+	struct decon_kms *dk;
+	unsigned long flags;
+	unsigned int f;
+	int ret;
+
+	ret = kstrtouint(val, 0, &f);
+	if (ret)
+		return ret;
+	guard(mutex)(&decon_one_lock);
+	dk = decon_one;
+	if (!dk)
+		return -ENODEV;
+	switch (f) {
+	case 0:
+		return 0;
+	case 1:
+		spin_lock_irqsave(&dk->trig_lock, flags);
+		dk->fault_lost_unmask = true;
+		spin_unlock_irqrestore(&dk->trig_lock, flags);
+		dev_warn(dk->drm.dev, "fault test: the next re-arm of the TE trigger will not be written\n");
+		return 0;
+	case 2:
+		ret = decon_panel_recover(dk, 0);
+		dev_warn(dk->drm.dev, "fault test: the panel's TE off: %d\n", ret);
+		return ret;
+	default:
+		return -EINVAL;
+	}
+}
+
+static int decon_fault_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "0\n");
+}
+
+static const struct kernel_param_ops decon_fault_ops = {
+	.set = decon_fault_set,
+	.get = decon_fault_get,
+};
+module_param_cb(fault, &decon_fault_ops, NULL, 0644);
+MODULE_PARM_DESC(fault, "test the frame watchdog: 1 loses the next trigger re-arm, 2 stops the panel's TE");
 
 static int dsim_wait_clear(struct decon_kms *dk, u32 bits)
 {
@@ -1226,6 +1532,8 @@ static int decon_drm_init(struct decon_kms *dk, struct drm_bridge *bridge)
 	if (ret)
 		return ret;
 	dk->registered = true;
+	scoped_guard(mutex, &decon_one_lock)
+		decon_one = dk;
 
 	drm_client_setup(drm, NULL);
 	return 0;
@@ -1264,8 +1572,11 @@ static int decon_dsi_detach(struct mipi_dsi_host *host,
 	struct decon_kms *dk = container_of(host, struct decon_kms, dsi_host);
 
 	if (dk->registered) {
+		scoped_guard(mutex, &decon_one_lock)
+			decon_one = NULL;
 		drm_dev_unplug(&dk->drm);
 		drm_atomic_helper_shutdown(&dk->drm);
+		cancel_delayed_work_sync(&dk->stall_work);
 	}
 	return 0;
 }
@@ -1275,6 +1586,11 @@ static const struct mipi_dsi_host_ops decon_dsi_host_ops = {
 	.detach = decon_dsi_detach,
 	.transfer = decon_dsi_transfer,
 };
+
+static void decon_destroy_wq(void *wq)
+{
+	destroy_workqueue(wq);
+}
 
 static int decon_probe(struct platform_device *pdev)
 {
@@ -1287,6 +1603,15 @@ static int decon_probe(struct platform_device *pdev)
 		return PTR_ERR(dk);
 	platform_set_drvdata(pdev, dk);
 	spin_lock_init(&dk->trig_lock);
+	mutex_init(&dk->recover_lock);
+	INIT_DELAYED_WORK(&dk->stall_work, decon_stall_work);
+	dk->armed_at = ktime_get();
+	dk->wq = alloc_workqueue("decon-stall", WQ_UNBOUND | WQ_FREEZABLE, 0);
+	if (!dk->wq)
+		return -ENOMEM;
+	ret = devm_add_action_or_reset(dev, decon_destroy_wq, dk->wq);
+	if (ret)
+		return ret;
 
 	dk->decon = devm_platform_ioremap_resource_byname(pdev, "decon");
 	if (IS_ERR(dk->decon))
@@ -1350,6 +1675,7 @@ static void decon_remove(struct platform_device *pdev)
 	struct decon_kms *dk = platform_get_drvdata(pdev);
 
 	mipi_dsi_host_unregister(&dk->dsi_host);
+	cancel_delayed_work_sync(&dk->stall_work);
 }
 
 static void decon_shutdown(struct platform_device *pdev)
@@ -1378,11 +1704,8 @@ static int decon_pm_suspend(struct device *dev)
 
 	spin_lock_irqsave(&dk->trig_lock, flags);
 	dk->sleeping = true;
-	if (!dk->trig_masked) {
-		rmw(dk->decon, DECON_HW_SW_TRIG_CONTROL,
-		    DECON_HW_TRIG_MASK_DECON, DECON_HW_TRIG_MASK_DECON);
-		dk->trig_masked = true;
-	}
+	if (!dk->trig_masked)
+		decon_mask(dk);
 	spin_unlock_irqrestore(&dk->trig_lock, flags);
 
 	/* a frame under way still reads through the SysMMU: it ends first */
@@ -1400,11 +1723,11 @@ static int decon_pm_resume(struct device *dev)
 	dk->sleeping = false;
 	/* frames wanted meanwhile (a commit, a vblank reference) start now */
 	if (dk->trig_masked && !dk->trig_held &&
-	    (dk->trig_frames || dk->trig_vblank || !READ_ONCE(psr))) {
-		rmw(dk->decon, DECON_HW_SW_TRIG_CONTROL,
-		    DECON_HW_TRIG_MASK_DECON, 0);
-		dk->trig_masked = false;
-	}
+	    (dk->trig_frames || dk->trig_vblank || !READ_ONCE(psr)))
+		decon_unmask(dk);
+	/* the time asleep is no stall */
+	dk->armed_at = ktime_get();
+	decon_watch(dk);
 	spin_unlock_irqrestore(&dk->trig_lock, flags);
 
 	decon_dp_resume(dk);

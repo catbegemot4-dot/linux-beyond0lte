@@ -336,6 +336,33 @@ static void beyond0_self_move(struct beyond0_panel *bp, struct mipi_dsi_multi_co
 	key2_off(ctx);
 }
 
+/* init-seq without the reset and supply steps (lpm_lock) */
+static void beyond0_init_seq(struct beyond0_panel *bp, struct mipi_dsi_multi_context *ctx)
+{
+	mipi_dsi_dcs_exit_sleep_mode_multi(ctx);
+	mipi_dsi_msleep(ctx, 20);
+	key1_on(ctx);
+	mipi_dsi_dcs_set_tear_on_multi(ctx, MIPI_DSI_DCS_TEAR_MODE_VBLANK);
+	key1_off(ctx);
+	key2_on(ctx);
+	mipi_dsi_dcs_write_seq_multi(ctx, 0xed, 0x4c);			/* ERR_FG */
+	mipi_dsi_dcs_write_seq_multi(ctx, 0xb9, 0x00, 0x00, 0x14, 0x00, 0x18,
+				     0x00, 0x00, 0x00, 0x00, 0x11, 0x03, 0x02,
+				     0x40, 0x02, 0x40);			/* TSP_HSYNC */
+	mipi_dsi_dcs_write_seq_multi(ctx, 0xf4, 0xeb, 0x1e, 0x19, 0x3a, 0x9f,
+				     0x0f, 0x09, 0xc0);			/* AVC2_ON */
+	/* FFC for the 1143 Mbit/s lane rate the bootloader programs */
+	mipi_dsi_dcs_write_seq_multi(ctx, 0xc5, 0x09, 0x10, 0xc8, 0x1d, 0x39,
+				     0x0f, 0x26, 0xe6, 0x24, 0xd2, 0x7a, 0x77,
+				     0x73, 0x00, 0xff, 0x78, 0x8b, 0x08, 0x00);
+	mipi_dsi_dcs_write_seq_multi(ctx, 0xc4, 0x5b, 0x41, 0x74, 0x0e, 0x00,
+				     0x72, 0x5a, 0x72, 0x72);		/* PARTIAL */
+	key2_off(ctx);
+	/* SLEEP_IN loses the colour engine's tables */
+	beyond0_set_mdnie(ctx);
+	beyond0_set_aor(ctx, backlight_get_brightness(bp->bl));
+}
+
 static int beyond0_prepare(struct drm_panel *panel)
 {
 	struct beyond0_panel *bp = to_beyond0(panel);
@@ -345,30 +372,7 @@ static int beyond0_prepare(struct drm_panel *panel)
 	if (!bp->asleep)
 		return 0;
 
-	/* init-seq without the reset and supply steps */
-	mipi_dsi_dcs_exit_sleep_mode_multi(&ctx);
-	mipi_dsi_msleep(&ctx, 20);
-	key1_on(&ctx);
-	mipi_dsi_dcs_set_tear_on_multi(&ctx, MIPI_DSI_DCS_TEAR_MODE_VBLANK);
-	key1_off(&ctx);
-	key2_on(&ctx);
-	mipi_dsi_dcs_write_seq_multi(&ctx, 0xed, 0x4c);			/* ERR_FG */
-	mipi_dsi_dcs_write_seq_multi(&ctx, 0xb9, 0x00, 0x00, 0x14, 0x00, 0x18,
-				     0x00, 0x00, 0x00, 0x00, 0x11, 0x03, 0x02,
-				     0x40, 0x02, 0x40);			/* TSP_HSYNC */
-	mipi_dsi_dcs_write_seq_multi(&ctx, 0xf4, 0xeb, 0x1e, 0x19, 0x3a, 0x9f,
-				     0x0f, 0x09, 0xc0);			/* AVC2_ON */
-	/* FFC for the 1143 Mbit/s lane rate the bootloader programs */
-	mipi_dsi_dcs_write_seq_multi(&ctx, 0xc5, 0x09, 0x10, 0xc8, 0x1d, 0x39,
-				     0x0f, 0x26, 0xe6, 0x24, 0xd2, 0x7a, 0x77,
-				     0x73, 0x00, 0xff, 0x78, 0x8b, 0x08, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&ctx, 0xc4, 0x5b, 0x41, 0x74, 0x0e, 0x00,
-				     0x72, 0x5a, 0x72, 0x72);		/* PARTIAL */
-	key2_off(&ctx);
-	/* SLEEP_IN loses the colour engine's tables */
-	beyond0_set_mdnie(&ctx);
-	beyond0_set_aor(&ctx, backlight_get_brightness(bp->bl));
-
+	beyond0_init_seq(bp, &ctx);
 	if (!ctx.accum_err)
 		bp->asleep = false;
 	return ctx.accum_err;
@@ -416,6 +420,7 @@ static int beyond0_unprepare(struct drm_panel *panel)
 		beyond0_lpm_exit(&ctx);
 		WRITE_ONCE(bp->lpm, 0);
 		WRITE_ONCE(bp->clock_on, false);
+		exynos9820_decon_note_lpm(bp->dsi->host, 0);
 	}
 	/* stock reloads side RAM after every power-off; this panel keeps power, but SLEEP_IN may not keep it */
 	bp->hands_loaded = false;
@@ -511,6 +516,7 @@ static ssize_t lpm_store(struct device *dev, struct device_attribute *attr, cons
 	if (ctx.accum_err)
 		return ctx.accum_err;
 	WRITE_ONCE(bp->lpm, nits);
+	exynos9820_decon_note_lpm(bp->dsi->host, nits);
 	return len;
 }
 static DEVICE_ATTR_RW(lpm);
@@ -647,6 +653,54 @@ static int beyond0_pm_notify(struct notifier_block *nb, unsigned long event, voi
 	return NOTIFY_DONE;
 }
 
+/*
+ * DECON's frame watchdog found frames wanted, none starting and this panel's TE not moving (2026-11-27: a black screen
+ * after the first AOD of a boot, until a reboot). 1: TE on again, as prepare sends it. 2: SLEEP_IN and the whole init
+ * sequence, out of low power mode (the shell's next AOD enters it again; until then the AOD shows at the backlight's
+ * level, and the panel's clock is off). 0 is the fault test: TE off (exynos9820-decon-kms fault=2).
+ */
+static int beyond0_recover(void *priv, unsigned int level)
+{
+	struct beyond0_panel *bp = priv;
+	struct mipi_dsi_multi_context ctx = { .dsi = bp->dsi };
+
+	guard(mutex)(&bp->lpm_lock);
+	if (bp->asleep)
+		return -EBUSY;
+	switch (level) {
+	case 0:
+		key1_on(&ctx);
+		mipi_dsi_dcs_set_tear_off_multi(&ctx);
+		key1_off(&ctx);
+		break;
+	case 1:
+		key1_on(&ctx);
+		mipi_dsi_dcs_set_tear_on_multi(&ctx, MIPI_DSI_DCS_TEAR_MODE_VBLANK);
+		key1_off(&ctx);
+		break;
+	default:
+		if (bp->lpm) {
+			beyond0_lpm_exit(&ctx);
+			WRITE_ONCE(bp->lpm, 0);
+			WRITE_ONCE(bp->clock_on, false);
+			exynos9820_decon_note_lpm(bp->dsi->host, 0);
+		}
+		bp->hands_loaded = false;
+		key1_on(&ctx);
+		mipi_dsi_dcs_enter_sleep_mode_multi(&ctx);
+		key1_off(&ctx);
+		mipi_dsi_msleep(&ctx, 120);
+		beyond0_init_seq(bp, &ctx);
+		mipi_dsi_msleep(&ctx, 34);
+		key1_on(&ctx);
+		mipi_dsi_dcs_set_display_on_multi(&ctx);
+		key1_off(&ctx);
+		break;
+	}
+	dev_info(&bp->dsi->dev, "recover %u: %d\n", level, ctx.accum_err);
+	return ctx.accum_err;
+}
+
 static int beyond0_probe(struct mipi_dsi_device *dsi)
 {
 	struct backlight_properties props = {
@@ -697,6 +751,7 @@ static int beyond0_probe(struct mipi_dsi_device *dsi)
 
 	/* the lit panel shows the bootloader's AOR until told otherwise */
 	backlight_update_status(bp->bl);
+	exynos9820_decon_set_recover(dsi->host, beyond0_recover, bp);
 	register_pm_notifier(&bp->pm_nb);
 	/* and S-Boot's own mDNIe tables, not Android's: a violet cast */
 	{
@@ -713,6 +768,7 @@ static void beyond0_remove(struct mipi_dsi_device *dsi)
 {
 	struct beyond0_panel *bp = mipi_dsi_get_drvdata(dsi);
 
+	exynos9820_decon_set_recover(dsi->host, NULL, NULL);
 	unregister_pm_notifier(&bp->pm_nb);
 	cancel_work_sync(&bp->resync);
 	mipi_dsi_detach(dsi);

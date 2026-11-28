@@ -8,5 +8,8 @@
 struct mipi_dsi_host;
 
 unsigned int exynos9820_decon_hold_frames(struct mipi_dsi_host *host, bool hold);
+void exynos9820_decon_note_lpm(struct mipi_dsi_host *host, unsigned int nits);
+void exynos9820_decon_set_recover(struct mipi_dsi_host *host, int (*recover)(void *priv, unsigned int level),
+				  void *priv);
 
 #endif
