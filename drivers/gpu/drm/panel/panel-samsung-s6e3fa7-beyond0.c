@@ -480,6 +480,57 @@ static int beyond0_bl_update_status(struct backlight_device *bl)
 }
 
 /* lpm: 0 for the normal mode, or 2, 10, 30 or 60 for low power mode at that many nits */
+/*
+ * The panel's own view of its state, read back over the link: the DCS power mode (0Ah), display mode (0Dh) and the
+ * count of packets it got corrupted (05h). Read after each change of low power mode, each clock start (with a hands
+ * upload or without), each init sequence again and at probe, as the baseline; one journal line each. On 2026-11-28
+ * the whole panel came up colour-inverted from the first AOD of a boot on, awake too, and neither SLEEP_IN nor the
+ * init sequence put it right; 0Dh's bit 5 says whether that is the DCS inversion, which INVOFF ends, or something
+ * else in the DDI. On the DCS inversion: INVOFF, and read again. The reads hold the frames, so that none goes out
+ * while the panel has the bus; at probe, with the bootloader's scanout still DECON's, they go between its frames as
+ * the vendor's ESD reads do.
+ */
+static void __beyond0_check(struct beyond0_panel *bp, const char *why, bool hold)
+{
+	struct mipi_dsi_device *dsi = bp->dsi;
+	u8 pm = 0, dm = 0, errs = 0, dm2 = 0;
+	ssize_t rp, rd, re, rd2 = 0;
+	bool inverted;
+
+	if (hold)
+		exynos9820_decon_hold_frames(dsi->host, true);
+	rp = mipi_dsi_dcs_read(dsi, MIPI_DCS_GET_POWER_MODE, &pm, 1);
+	rd = mipi_dsi_dcs_read(dsi, MIPI_DCS_GET_DISPLAY_MODE, &dm, 1);
+	re = mipi_dsi_dcs_read(dsi, MIPI_DCS_GET_ERROR_COUNT_ON_DSI, &errs, 1);
+	inverted = rd == 1 && (dm & BIT(5));
+	if (inverted) {
+		struct mipi_dsi_multi_context ctx = { .dsi = dsi };
+
+		mipi_dsi_dcs_write_seq_multi(&ctx, MIPI_DCS_EXIT_INVERT_MODE);
+		rd2 = ctx.accum_err ?: mipi_dsi_dcs_read(dsi, MIPI_DCS_GET_DISPLAY_MODE, &dm2, 1);
+	}
+	if (hold)
+		exynos9820_decon_hold_frames(dsi->host, false);
+
+	if (rp != 1 || rd != 1 || re != 1) {
+		dev_warn(&dsi->dev, "state after %s: not read (power mode %zd, display mode %zd, errors %zd)\n",
+			 why, rp, rd, re);
+		return;
+	}
+	if (inverted)
+		dev_warn(&dsi->dev, "state after %s: power mode %02x, display mode %02x: INVERTED; INVOFF, then %02x (%zd)\n",
+			 why, pm, dm, dm2, rd2);
+	else
+		dev_info(&dsi->dev, "state after %s: power mode %02x (%s%s%s%s), display mode %02x, DSI errors %u\n",
+			 why, pm, pm & BIT(4) ? "awake" : "SLEEP IN", pm & BIT(2) ? ", on" : ", DISPLAY OFF",
+			 pm & BIT(6) ? ", idle" : "", pm & BIT(5) ? ", partial" : "", dm, errs);
+}
+
+static void beyond0_check(struct beyond0_panel *bp, const char *why)
+{
+	__beyond0_check(bp, why, true);
+}
+
 static ssize_t lpm_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct beyond0_panel *bp = dev_get_drvdata(dev);
@@ -520,6 +571,7 @@ static ssize_t lpm_store(struct device *dev, struct device_attribute *attr, cons
 		return ctx.accum_err;
 	WRITE_ONCE(bp->lpm, nits);
 	exynos9820_decon_note_lpm(bp->dsi->host, nits);
+	beyond0_check(bp, nits ? "entering low power mode" : "leaving low power mode");
 	return len;
 }
 static DEVICE_ATTR_RW(lpm);
@@ -547,6 +599,7 @@ static ssize_t self_clock_store(struct device *dev, struct device_attribute *att
 	struct beyond0_panel *bp = dev_get_drvdata(dev);
 	struct mipi_dsi_multi_context ctx = { .dsi = bp->dsi };
 	unsigned int x, y, fmt = 24;
+	bool uploaded;
 	int off, ret;
 
 	if (sysfs_streq(buf, "off")) {
@@ -601,16 +654,20 @@ static ssize_t self_clock_store(struct device *dev, struct device_attribute *att
 		beyond0_clock_set(bp, &ctx);
 		return ctx.accum_err ?: len;
 	}
+	uploaded = !bp->hands_loaded;
 	if (!bp->hands_loaded) {
 		beyond0_side_ram(bp, &ctx, 0x01, bp->hands->data, HANDS_SIZE);
-		if (ctx.accum_err)
+		if (ctx.accum_err) {
+			beyond0_check(bp, "a hands upload that failed");
 			return ctx.accum_err;
+		}
 		bp->hands_loaded = true;
 	}
 	bp->clock_x = x;
 	bp->clock_y = y;
 	beyond0_clock_set(bp, &ctx);
 	beyond0_self_move(bp, &ctx, self_move);
+	beyond0_check(bp, uploaded ? "the hands upload and the clock's start" : "the clock's start");
 	if (ctx.accum_err)
 		return ctx.accum_err;
 	WRITE_ONCE(bp->clock_on, true);
@@ -743,6 +800,7 @@ static int beyond0_recover(void *priv, unsigned int level)
 		key1_off(&ctx);
 		if (nits && !ctx.accum_err)
 			beyond0_recover_lpm(bp, &ctx, nits, clock);
+		beyond0_check(bp, "the init sequence again");
 		break;
 	}
 	dev_info(&bp->dsi->dev, "recover %u: %d\n", level, ctx.accum_err);
@@ -809,6 +867,7 @@ static int beyond0_probe(struct mipi_dsi_device *dsi)
 		if (ctx.accum_err)
 			dev_warn(dev, "mDNIe tables not written: %d\n", ctx.accum_err);
 	}
+	__beyond0_check(bp, "probe", false);
 	return 0;
 }
 

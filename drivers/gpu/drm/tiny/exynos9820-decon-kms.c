@@ -52,6 +52,7 @@
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_mipi_dsi.h>
+#include <video/mipi_display.h>
 #include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_of.h>
 #include <drm/drm_panel.h>
@@ -96,9 +97,12 @@
 #define DSIM_PAYLOAD			0x005c
 #define DSIM_RXFIFO			0x0060
 #define DSIM_FIFOCTRL			0x0068
+#define DSIM_EMPTY_RX			BIT(12)
 #define DSIM_FULL_PH_SFR		BIT(11)
 #define DSIM_EMPTY_PH_SFR		BIT(10)
 #define DSIM_FULL_PL_SFR		BIT(9)
+#define DSIM_PKTHDR_BTA			BIT(24)		/* the panel gets the bus after this packet */
+#define DSIM_RX_FIFO_DEPTH		64
 
 #define S10E_WIDTH			1080
 #define S10E_HEIGHT			2280
@@ -922,6 +926,13 @@ static int decon_dp_init(struct decon_kms *dk)
 #define DSIM_INTSRC_ERRORS		(BIT(27) | GENMASK(23, 19))	/* PH overflow, invalid SFR, abnormal
 								   command, LPRX/BTA timeouts, underrun */
 #define DECON_EXTRA_ERRORS		(BIT(8) | BIT(4))		/* resource conflict, timeout */
+#define DSIM_INTSRC_LPRX_TOUT		BIT(21)
+#define DSIM_INTSRC_BTA_TOUT		BIT(20)
+#define DSIM_INTSRC_RX_DATA_DONE	BIT(18)
+#define DSIM_INTSRC_RX_ECC		BIT(15)
+#define DSIM_INTSRC_RX_CRC		BIT(14)
+#define DSIM_INTSRC_RX			(DSIM_INTSRC_LPRX_TOUT | DSIM_INTSRC_BTA_TOUT | DSIM_INTSRC_RX_DATA_DONE | \
+					 DSIM_INTSRC_RX_ECC | DSIM_INTSRC_RX_CRC)
 
 static void decon_check_errors(struct decon_kms *dk, const char *when)
 {
@@ -1431,38 +1442,27 @@ static int dsim_wait_clear(struct decon_kms *dk, u32 bits)
 				  10, 100000);
 }
 
-static ssize_t decon_dsi_transfer(struct mipi_dsi_host *host,
-				  const struct mipi_dsi_msg *msg)
+/* one packet into the command FIFO (dsi_lock): its payload, then its header, then until the header has gone */
+static int decon_dsi_send(struct decon_kms *dk, const struct mipi_dsi_packet *pkt, bool bta)
 {
-	struct decon_kms *dk = container_of(host, struct decon_kms, dsi_host);
-	struct mipi_dsi_packet pkt;
 	u32 val;
 	size_t i;
 	int ret;
 
-	if (msg->rx_len)
-		return -EOPNOTSUPP;	/* no BTA/RX path yet */
-
-	ret = mipi_dsi_create_packet(&pkt, msg);
-	if (ret)
-		return ret;
-
-	guard(mutex)(&dk->dsi_lock);
-
 	ret = dsim_wait_clear(dk, DSIM_FULL_PH_SFR);
-	for (i = 0; !ret && i < pkt.payload_length; i += 4) {
-		size_t n = min_t(size_t, 4, pkt.payload_length - i);
+	for (i = 0; !ret && i < pkt->payload_length; i += 4) {
+		size_t n = min_t(size_t, 4, pkt->payload_length - i);
 
 		val = 0;
-		memcpy(&val, pkt.payload + i, n);
+		memcpy(&val, pkt->payload + i, n);
 		ret = dsim_wait_clear(dk, DSIM_FULL_PL_SFR);
 		if (!ret)
 			writel(le32_to_cpu((__force __le32)val),
 			       dk->dsim + DSIM_PAYLOAD);
 	}
 	if (!ret) {
-		writel(pkt.header[0] | pkt.header[1] << 8 | pkt.header[2] << 16,
-		       dk->dsim + DSIM_PKTHDR);
+		writel(pkt->header[0] | pkt->header[1] << 8 | pkt->header[2] << 16 |
+		       (bta ? DSIM_PKTHDR_BTA : 0), dk->dsim + DSIM_PKTHDR);
 		ret = readl_poll_timeout(dk->dsim + DSIM_FIFOCTRL, val,
 					 val & DSIM_EMPTY_PH_SFR, 10, 100000);
 	}
@@ -1476,10 +1476,128 @@ static ssize_t decon_dsi_transfer(struct mipi_dsi_host *host,
 			dk->stuck_dumped = true;
 			decon_print_regs(dk, &p, "stuck: ");
 		}
-		return ret;
 	}
+	return ret;
+}
 
-	return msg->tx_len;
+/*
+ * What the panel sent back after a bus turnaround, as the vendor's dsim_read_data() parses it: an error report
+ * (its bits kept for the caller), an EoTp, a short read response of 1 or 2 bytes, or a long one, its payload in the
+ * words after its header. Returns the bytes read into buf (at most len), or a negative error.
+ */
+static ssize_t decon_dsi_rx(struct decon_kms *dk, u8 *buf, size_t len, u16 *err_report)
+{
+	unsigned int depth = DSIM_RX_FIFO_DEPTH;
+	ssize_t got = -ENODATA;
+	u32 w, n, i;
+
+	*err_report = 0;
+	do {
+		w = readl(dk->dsim + DSIM_RXFIFO);
+		switch (w & 0xff) {
+		case MIPI_DSI_RX_ACKNOWLEDGE_AND_ERROR_REPORT:
+			*err_report |= (w >> 8) & 0xffff;
+			break;
+		case MIPI_DSI_RX_END_OF_TRANSMISSION:
+			break;
+		case MIPI_DSI_RX_DCS_SHORT_READ_RESPONSE_1BYTE:
+		case MIPI_DSI_RX_GENERIC_SHORT_READ_RESPONSE_1BYTE:
+			if (len >= 1)
+				buf[0] = (w >> 8) & 0xff;
+			got = min_t(size_t, len, 1);
+			break;
+		case MIPI_DSI_RX_DCS_SHORT_READ_RESPONSE_2BYTE:
+		case MIPI_DSI_RX_GENERIC_SHORT_READ_RESPONSE_2BYTE:
+			for (i = 0; i < 2 && i < len; i++)
+				buf[i] = (w >> (8 + 8 * i)) & 0xff;
+			got = min_t(size_t, len, 2);
+			break;
+		case MIPI_DSI_RX_DCS_LONG_READ_RESPONSE:
+		case MIPI_DSI_RX_GENERIC_LONG_READ_RESPONSE:
+			n = (w >> 8) & 0xffff;
+			for (i = 0; i < n; i++) {
+				if (!(i % 4))
+					w = readl(dk->dsim + DSIM_RXFIFO);
+				if (i < len)
+					buf[i] = (w >> (8 * (i % 4))) & 0xff;
+			}
+			got = min_t(size_t, len, n);
+			break;
+		default:
+			dev_warn_ratelimited(dk->drm.dev, "DSI read: an unknown packet 0x%08x\n", w);
+			return -EPROTO;
+		}
+	} while (!(readl(dk->dsim + DSIM_FIFOCTRL) & DSIM_EMPTY_RX) && --depth);
+	if (!depth)
+		return -EOVERFLOW;
+	return got;
+}
+
+static ssize_t decon_dsi_read(struct decon_kms *dk, const struct mipi_dsi_msg *msg,
+			      const struct mipi_dsi_packet *pkt)
+{
+	struct mipi_dsi_packet max;
+	struct mipi_dsi_msg mmsg = {
+		.channel = msg->channel,
+		.type = MIPI_DSI_SET_MAXIMUM_RETURN_PACKET_SIZE,
+		.tx_len = 2,
+		.tx_buf = (u8 []){ msg->rx_len & 0xff, msg->rx_len >> 8 },
+	};
+	unsigned int stale = 0;
+	u32 val;
+	u16 report;
+	ssize_t got;
+	int ret;
+
+	/* nothing left over from an earlier read, and the RX causes cleared */
+	while (!(readl(dk->dsim + DSIM_FIFOCTRL) & DSIM_EMPTY_RX) && stale < DSIM_RX_FIFO_DEPTH) {
+		readl(dk->dsim + DSIM_RXFIFO);
+		stale++;
+	}
+	if (stale)
+		dev_warn_ratelimited(dk->drm.dev, "DSI read: %u stale words in the RX FIFO\n", stale);
+	writel(DSIM_INTSRC_RX, dk->dsim + DSIM_INTSRC);
+
+	/* as the vendor does: the largest answer allowed, then the request with the bus turned over */
+	ret = mipi_dsi_create_packet(&max, &mmsg);
+	if (!ret)
+		ret = decon_dsi_send(dk, &max, false);
+	if (!ret)
+		ret = decon_dsi_send(dk, pkt, true);
+	if (ret)
+		return ret;
+	ret = readl_poll_timeout(dk->dsim + DSIM_INTSRC, val,
+				 val & (DSIM_INTSRC_RX_DATA_DONE | DSIM_INTSRC_BTA_TOUT | DSIM_INTSRC_LPRX_TOUT),
+				 10, 100000);
+	writel(val & DSIM_INTSRC_RX, dk->dsim + DSIM_INTSRC);
+	if (ret || !(val & DSIM_INTSRC_RX_DATA_DONE)) {
+		dev_warn_ratelimited(dk->drm.dev, "DSI read %02x: no answer (INTSRC 0x%08x)\n",
+				     msg->tx_len ? ((const u8 *)msg->tx_buf)[0] : 0, val);
+		return ret ?: -ETIMEDOUT;
+	}
+	got = decon_dsi_rx(dk, msg->rx_buf, msg->rx_len, &report);
+	if (report || (val & (DSIM_INTSRC_RX_ECC | DSIM_INTSRC_RX_CRC)))
+		dev_warn_ratelimited(dk->drm.dev, "DSI read %02x: the panel reports errors 0x%04x (INTSRC 0x%08x)\n",
+				     msg->tx_len ? ((const u8 *)msg->tx_buf)[0] : 0, report, val);
+	return got;
+}
+
+static ssize_t decon_dsi_transfer(struct mipi_dsi_host *host,
+				  const struct mipi_dsi_msg *msg)
+{
+	struct decon_kms *dk = container_of(host, struct decon_kms, dsi_host);
+	struct mipi_dsi_packet pkt;
+	int ret;
+
+	ret = mipi_dsi_create_packet(&pkt, msg);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&dk->dsi_lock);
+	if (msg->rx_len)
+		return decon_dsi_read(dk, msg, &pkt);
+	ret = decon_dsi_send(dk, &pkt, false);
+	return ret ?: msg->tx_len;
 }
 
 static int decon_drm_init(struct decon_kms *dk, struct drm_bridge *bridge)
