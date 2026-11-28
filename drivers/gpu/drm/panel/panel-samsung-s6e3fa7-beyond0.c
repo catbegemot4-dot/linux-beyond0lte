@@ -91,6 +91,21 @@ static inline struct beyond0_panel *to_beyond0(struct drm_panel *panel)
 #define key3_off(ctx)	mipi_dsi_dcs_write_seq_multi(ctx, 0xfc, 0xa5, 0xa5)
 
 /*
+ * After a sequence that failed part way: a multi context sends nothing once it has an error, so the key its sequence
+ * opened stays open, and the next sequence's packets then reach registers they were never meant for. DECON has
+ * emptied its FIFOs when a packet got stuck, so the three keys close on a clean link, from a context of their own.
+ */
+static void beyond0_close_keys(struct mipi_dsi_device *dsi, const char *why, int err)
+{
+	struct mipi_dsi_multi_context ctx = { .dsi = dsi };
+
+	key3_off(&ctx);
+	key2_off(&ctx);
+	key1_off(&ctx);
+	dev_warn(&dsi->dev, "%s failed (%d): keys closed again: %d\n", why, err, ctx.accum_err);
+}
+
+/*
  * mDNIe "Natural" (Android's Settings > Display > Screen mode > Natural): the UI scenario table of
  * s6e3fa7_beyond0_a3_s0_panel_mdnie.h with the D65 white (ff fc f6) the panel's colour coordinate gives, since
  * it lies inside the calibration centre. DFh, DEh, DDh are written in that order behind the level 2 key.
@@ -159,6 +174,16 @@ static const struct {
 
 #define avc2(ctx, on)	mipi_dsi_dcs_write_seq_multi(ctx, 0xf4, 0xeb, 0x1e, 0x19, 0x3a, 0x9f, 0x0f, 0x09, \
 						     (on) ? 0xc0 : 0x80)
+
+/* the table row of a low power mode, ARRAY_SIZE(beyond0_lpm) if there is none */
+static unsigned int beyond0_lpm_index(unsigned int nits)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(beyond0_lpm) && beyond0_lpm[i].nits != nits; i++)
+		;
+	return i;
+}
 
 static void beyond0_lpm_enter(struct mipi_dsi_multi_context *ctx, unsigned int i)
 {
@@ -240,6 +265,18 @@ static void beyond0_side_ram(struct beyond0_panel *bp, struct mipi_dsi_multi_con
 	size_t off, n;
 
 	/*
+	 * Not over a link a packet got stuck on since the panel's last init sequence: what was left of that packet may
+	 * have reached the DDI as part of another, with the level 2 key open. The caller runs the init sequence first.
+	 */
+	if (exynos9820_decon_link_dirty(bp->dsi->host, false)) {
+		dev_warn(&bp->dsi->dev, "side RAM %02x: not sent, a packet got stuck since the last init sequence\n",
+			 region);
+		if (!ctx->accum_err)
+			ctx->accum_err = -EAGAIN;
+		return;
+	}
+
+	/*
 	 * The clock off (as "off" stops it), then a wait before the first write. After a crash reset (2026-11-08) the
 	 * bands were noise, and uploads sent right behind the stop kept only their last third; the same upload a
 	 * second after the stop was whole. Most likely the clock goes on reading side RAM for a while and side RAM
@@ -273,6 +310,8 @@ static void beyond0_side_ram(struct beyond0_panel *bp, struct mipi_dsi_multi_con
 			mipi_dsi_dcs_write_buffer_multi(ctx, bp->side_buf, n + 1);
 		}
 		key2_off(ctx);
+		if (ctx->accum_err)
+			beyond0_close_keys(bp->dsi, "a side RAM upload", ctx->accum_err);
 		frames = exynos9820_decon_hold_frames(bp->dsi->host, false);
 		dev_info(&bp->dsi->dev, "side RAM %02x: %zu bytes in %lld ms (attempt %u, %u frames got in, error %d)\n",
 			 region, len, ktime_ms_delta(ktime_get(), start), attempt, frames, ctx->accum_err);
@@ -340,6 +379,8 @@ static void beyond0_self_move(struct beyond0_panel *bp, struct mipi_dsi_multi_co
 /* init-seq without the reset and supply steps (lpm_lock) */
 static void beyond0_init_seq(struct beyond0_panel *bp, struct mipi_dsi_multi_context *ctx)
 {
+	/* a packet stuck from here on marks the link again */
+	exynos9820_decon_link_dirty(bp->dsi->host, true);
 	mipi_dsi_dcs_exit_sleep_mode_multi(ctx);
 	mipi_dsi_msleep(ctx, 20);
 	key1_on(ctx);
@@ -362,6 +403,21 @@ static void beyond0_init_seq(struct beyond0_panel *bp, struct mipi_dsi_multi_con
 	/* SLEEP_IN loses the colour engine's tables */
 	beyond0_set_mdnie(ctx);
 	beyond0_set_aor(ctx, backlight_get_brightness(bp->bl));
+}
+
+/* SLEEP_IN, the init sequence again and DISPLAY_ON, as recover 2 does them (lpm_lock); side RAM is lost */
+static void beyond0_reinit(struct beyond0_panel *bp, struct mipi_dsi_multi_context *ctx)
+{
+	bp->hands_loaded = false;
+	key1_on(ctx);
+	mipi_dsi_dcs_enter_sleep_mode_multi(ctx);
+	key1_off(ctx);
+	mipi_dsi_msleep(ctx, 120);
+	beyond0_init_seq(bp, ctx);
+	mipi_dsi_msleep(ctx, 34);
+	key1_on(ctx);
+	mipi_dsi_dcs_set_display_on_multi(ctx);
+	key1_off(ctx);
 }
 
 static int beyond0_prepare(struct drm_panel *panel)
@@ -567,8 +623,11 @@ static ssize_t lpm_store(struct device *dev, struct device_attribute *attr, cons
 		WRITE_ONCE(bp->clock_on, false);
 		bp->recover_restored = false;
 	}
-	if (ctx.accum_err)
+	if (ctx.accum_err) {
+		beyond0_close_keys(bp->dsi, nits ? "entering low power mode" : "leaving low power mode",
+				   ctx.accum_err);
 		return ctx.accum_err;
+	}
 	WRITE_ONCE(bp->lpm, nits);
 	exynos9820_decon_note_lpm(bp->dsi->host, nits);
 	beyond0_check(bp, nits ? "entering low power mode" : "leaving low power mode");
@@ -655,6 +714,18 @@ static ssize_t self_clock_store(struct device *dev, struct device_attribute *att
 		return ctx.accum_err ?: len;
 	}
 	uploaded = !bp->hands_loaded;
+	if (!bp->hands_loaded && exynos9820_decon_link_dirty(bp->dsi->host, false)) {
+		/* out of low power mode, the init sequence, and back in at the same level, before the hands go */
+		dev_warn(&bp->dsi->dev, "self clock: a packet got stuck since the last init sequence; that first\n");
+		beyond0_lpm_exit(&ctx);
+		beyond0_reinit(bp, &ctx);
+		beyond0_lpm_enter(&ctx, beyond0_lpm_index(bp->lpm));
+		beyond0_check(bp, "the init sequence for a dirty link");
+		if (ctx.accum_err) {
+			beyond0_close_keys(bp->dsi, "the init sequence for a dirty link", ctx.accum_err);
+			return ctx.accum_err;
+		}
+	}
 	if (!bp->hands_loaded) {
 		beyond0_side_ram(bp, &ctx, 0x01, bp->hands->data, HANDS_SIZE);
 		if (ctx.accum_err) {
@@ -668,8 +739,10 @@ static ssize_t self_clock_store(struct device *dev, struct device_attribute *att
 	beyond0_clock_set(bp, &ctx);
 	beyond0_self_move(bp, &ctx, self_move);
 	beyond0_check(bp, uploaded ? "the hands upload and the clock's start" : "the clock's start");
-	if (ctx.accum_err)
+	if (ctx.accum_err) {
+		beyond0_close_keys(bp->dsi, "the clock's start", ctx.accum_err);
 		return ctx.accum_err;
+	}
 	WRITE_ONCE(bp->clock_on, true);
 	return len;
 }
@@ -734,8 +807,7 @@ static void beyond0_recover_lpm(struct beyond0_panel *bp, struct mipi_dsi_multi_
 		dev_warn(&bp->dsi->dev, "recover: stays out of low power mode (it was put back once in this AOD)\n");
 		return;
 	}
-	for (i = 0; i < ARRAY_SIZE(beyond0_lpm) && beyond0_lpm[i].nits != nits; i++)
-		;
+	i = beyond0_lpm_index(nits);
 	if (i == ARRAY_SIZE(beyond0_lpm))
 		return;
 	bp->recover_restored = true;
@@ -788,21 +860,14 @@ static int beyond0_recover(void *priv, unsigned int level)
 			WRITE_ONCE(bp->clock_on, false);
 			exynos9820_decon_note_lpm(bp->dsi->host, 0);
 		}
-		bp->hands_loaded = false;
-		key1_on(&ctx);
-		mipi_dsi_dcs_enter_sleep_mode_multi(&ctx);
-		key1_off(&ctx);
-		mipi_dsi_msleep(&ctx, 120);
-		beyond0_init_seq(bp, &ctx);
-		mipi_dsi_msleep(&ctx, 34);
-		key1_on(&ctx);
-		mipi_dsi_dcs_set_display_on_multi(&ctx);
-		key1_off(&ctx);
+		beyond0_reinit(bp, &ctx);
 		if (nits && !ctx.accum_err)
 			beyond0_recover_lpm(bp, &ctx, nits, clock);
 		beyond0_check(bp, "the init sequence again");
 		break;
 	}
+	if (ctx.accum_err)
+		beyond0_close_keys(bp->dsi, "a recover", ctx.accum_err);
 	dev_info(&bp->dsi->dev, "recover %u: %d\n", level, ctx.accum_err);
 	return ctx.accum_err;
 }

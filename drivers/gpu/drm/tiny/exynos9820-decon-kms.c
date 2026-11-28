@@ -102,6 +102,8 @@
 #define DSIM_EMPTY_PH_SFR		BIT(10)
 #define DSIM_FULL_PL_SFR		BIT(9)
 #define DSIM_PKTHDR_BTA			BIT(24)		/* the panel gets the bus after this packet */
+#define DSIM_NINIT_CMD			(BIT(2) | BIT(1) | BIT(0))	/* the RX, payload and header FIFOs: 0
+								   holds them in reset (set while running) */
 #define DSIM_RX_FIFO_DEPTH		64
 
 #define S10E_WIDTH			1080
@@ -175,6 +177,7 @@ struct decon_kms {
 	struct mipi_dsi_host dsi_host;
 	struct mutex dsi_lock;		/* one packet in the FIFO at a time */
 	bool stuck_dumped;		/* the registers of the first stuck FIFO are in the log (dsi_lock) */
+	bool link_dirty;		/* a packet got stuck since the panel's last init sequence (dsi_lock) */
 	bool registered;
 
 	/* what S-Boot was scanning out, restored (blacked) on disable */
@@ -1382,6 +1385,8 @@ static void decon_stall_work(struct work_struct *work)
  * panel stops its TE (as if the panel side failed). The watchdog should report the stall within STALL_MS of the next
  * update and bring the frames back ("frames are back"). Reads back 0.
  */
+static void decon_dsi_reset_fifos(struct decon_kms *dk, const char *why);
+
 static struct decon_kms *decon_one;
 static DEFINE_MUTEX(decon_one_lock);
 
@@ -1416,6 +1421,10 @@ static int decon_fault_set(const char *val, const struct kernel_param *kp)
 		dev_warn(dk->drm.dev, "fault test: the panel's TE off%s: %d\n",
 			 f == 3 ? ", and not on again in step 2" : "", ret);
 		return ret;
+	case 4:
+		scoped_guard(mutex, &dk->dsi_lock)
+			decon_dsi_reset_fifos(dk, "fault test");
+		return 0;
 	default:
 		return -EINVAL;
 	}
@@ -1432,7 +1441,7 @@ static const struct kernel_param_ops decon_fault_ops = {
 };
 module_param_cb(fault, &decon_fault_ops, NULL, 0644);
 MODULE_PARM_DESC(fault, "test the frame watchdog: 1 loses the next trigger re-arm, 2 stops the panel's TE, "
-		 "3 stops it so that only the init sequence brings it back");
+		 "3 stops it so that only the init sequence brings it back, 4 empties the DSI command FIFOs");
 
 static int dsim_wait_clear(struct decon_kms *dk, u32 bits)
 {
@@ -1441,6 +1450,39 @@ static int dsim_wait_clear(struct decon_kms *dk, u32 bits)
 	return readl_poll_timeout(dk->dsim + DSIM_FIFOCTRL, val, !(val & bits),
 				  10, 100000);
 }
+
+/*
+ * The command FIFOs emptied (dsi_lock), as mainline's samsung-dsim does at link init: their nInit bits cleared, then
+ * set again. After a packet that got stuck part way, its payload words stay in the FIFO, and the next packet's header
+ * takes them for its own: every packet after it is shifted, and with the level 2 key open, image bytes as command
+ * bytes write the DDI's registers (0xff and 0xcc in the hands). The link is then marked dirty until the panel's
+ * next init sequence: the panel sends no hands upload over it meanwhile.
+ */
+static void decon_dsi_reset_fifos(struct decon_kms *dk, const char *why)
+{
+	u32 before = readl(dk->dsim + DSIM_FIFOCTRL);
+
+	writel(before & ~DSIM_NINIT_CMD, dk->dsim + DSIM_FIFOCTRL);
+	usleep_range(1000, 2000);
+	writel(before | DSIM_NINIT_CMD, dk->dsim + DSIM_FIFOCTRL);
+	usleep_range(1000, 2000);
+	dk->link_dirty = true;
+	dev_warn(dk->drm.dev, "DSI command FIFOs emptied (%s): FIFOCTRL 0x%08x -> 0x%08x; the link is dirty\n",
+		 why, before, readl(dk->dsim + DSIM_FIFOCTRL));
+}
+
+bool exynos9820_decon_link_dirty(struct mipi_dsi_host *host, bool clear)
+{
+	struct decon_kms *dk = container_of(host, struct decon_kms, dsi_host);
+	bool dirty;
+
+	guard(mutex)(&dk->dsi_lock);
+	dirty = dk->link_dirty;
+	if (clear)
+		dk->link_dirty = false;
+	return dirty;
+}
+EXPORT_SYMBOL_GPL(exynos9820_decon_link_dirty);
 
 /* one packet into the command FIFO (dsi_lock): its payload, then its header, then until the header has gone */
 static int decon_dsi_send(struct decon_kms *dk, const struct mipi_dsi_packet *pkt, bool bta)
@@ -1476,6 +1518,7 @@ static int decon_dsi_send(struct decon_kms *dk, const struct mipi_dsi_packet *pk
 			dk->stuck_dumped = true;
 			decon_print_regs(dk, &p, "stuck: ");
 		}
+		decon_dsi_reset_fifos(dk, "a stuck packet");
 	}
 	return ret;
 }
