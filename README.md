@@ -2,7 +2,8 @@ Linux 7.2.15 for the Samsung Galaxy S10e (beyond0lte, SM-G970F)
 ================================================================
 
 Mainline Linux for the Samsung Galaxy S10e (SM-G970F, codename beyond0lte, Exynos 9820). It runs the
-phone on **Mobian** (Debian trixie with Mobian's repository) with Phosh, next to LineageOS.
+phone on **[VibeOS](https://github.com/pulpoff/vibeos)** (Debian with Mobian's repository and VibeOS's GNOME
+Shell), next to LineageOS.
 
 The tree is stable **v7.2.15**, plus the Exynos 9820 work of
 [chiffathefox/exynos-9820-mainline-linux](https://github.com/chiffathefox/exynos-9820-mainline-linux)
@@ -10,29 +11,48 @@ The tree is stable **v7.2.15**, plus the Exynos 9820 work of
 this tree: it is built into U-Boot and handed to Linux from there (see `mobian/uboot/`).
 
 7.2.15 is the last 7.2 stable release: kernel.org has marked 7.2 end of life, and this tree stays on it.
-Use the `main` branch; every update is one commit of the whole tree, this README and `mobian/`.
+Use the `main` branch; updates are commits on it, one per change.
+
+Releases
+========
+
+The source of the kernel each VibeOS release ships for the Galaxy S10e is tagged here; each tag's message says
+what that release's build took from it:
+
+- `vibeos-0.1.4.3`: VibeOS 0.1.4.3, kernel release `7.2.15-s10e` (a branch off the 2026-11-12 state of `main`).
+- `vibeos-0.1.5`: VibeOS 0.1.5, kernel release `7.2.15-s10e-2`.
+- `vibeos-0.1.6`: VibeOS 0.1.6, kernel release `7.2.15-s10e-2` with the display modules of the update below,
+  which `main` contains.
 
 New in this version
 ===================
 
-* **The wide camera takes 4:3 photos again.** The S5K2L4's full-size modes (4032x3024, 4032x2268) send its
-  phase detection pixels on CSI-2 virtual channel 1, which the CSIS driver does not filter yet: their frames
-  came out black or striped, and a 4:3 photo landed on 4032x2268. The sensor driver now offers them only with
-  `s5k3p9.full_modes=1`, so libcamera serves every size from the 2016x1134 and 1008x756 modes; a 4:3 photo is
-  1400x1050 until the CSIS drops VC1.
-* **Video:** a STREAMOFF no longer waits out its timeout (the frame interrupt's flags were cleared before the
-  wait looked at them), and the decoder's capture planes are whole lines of one height. 1080p was 1920 x 1088 +
-  64 luma bytes, and GStreamer's v4l2 pool threw every queued buffer away on a flushing seek.
-* **Always On Display:** an upload of the clock hands that a frame cut short is sent again, and the display
-  link's error bits (DSIM underrun, DECON timeout) are logged and cleared.
-* **Charging:** a source that drops out under the current it advertises (a PC's USB 2.0 port behind a cable
-  claiming Type-C 3.0 A) no longer makes the charger flap a dozen times a second: the input steps down 100 mA at
-  a time, to 500 mA at the least, until the cable is pulled.
-* **SoC sleep (still off):** after the PERST# brcmfmac keeps the Wi-Fi firmware when it is still running,
-  instead of reloading it (about 10 s and the association).
+The display's stall recovery. Everything below except the last point was tried on the phone on 2026-11-28,
+awake and in the AOD, with real stalls and with faults injected through `exynos9820-decon-kms.fault`.
 
-The previous update, Linux 7.2.15 with a steadier suspend to idle and the SoC's own sleep state, is commit
-5b7e5133 in this branch's history.
+* **The picture comes back after a display stall.** Now and then DECON started no frame again after a command
+  to the panel, most often at the first AOD of a boot, and the screen stayed black until a reboot. A frame
+  watchdog now sees frames wanted and none started, and recovers in steps: the TE trigger armed again, the
+  panel's TE switched on again, then the panel's init sequence again: INVOFF, SWRESET, and the brightness
+  registers as the bootloader left them, read back to check (`panel-samsung-s6e3fa7-beyond0.recover_swreset`,
+  on). On the phone a stall that came by itself healed at the third step, and an injected one was gone 1.8 s
+  after it was seen, with the brightness and colours unchanged.
+* **The panel's state is read back over DSI** (power mode 0Ah, display mode 0Dh, the error count 05h) after each
+  change of low power mode, each clock start and each recovery, and logged. The panel sometimes answers a read
+  after DECON's turnaround timeout; that late answer is now waited for and read (tested at the desk against a
+  stand-in DSIM; no late answer came during the phone's tests).
+* **A stuck DSI packet no longer reaches the panel half sent:** after a command timeout DECON's command FIFOs are
+  emptied and the link counts as dirty, and the next upload to the panel's side RAM runs the init sequence first.
+  On the phone, with a stuck packet injected before an AOD, the init sequence ran, all seven brightness registers
+  read back, and the AOD clock came up as usual.
+* **The AOD's clock hands go into the panel's side RAM before the first AOD:** in normal mode, between frames,
+  30 s after the panel comes up (`hands_early`; 0 restores the old behaviour), not at the first AOD's clock start,
+  where the upload met the stall above. A first AOD before that waits for the upload, between frames.
+* **Back into the AOD after a recovery in it**, at the same level and with the clock running: in the code, not
+  yet run with a stall in the AOD on this version.
+
+The previous update, with the TV through a USB-C dock and no grey noise after the screen goes off, is commit
+e4852ec3 (`vibeos-0.1.5`) in this branch's history.
 
 What works
 ==========
@@ -49,7 +69,7 @@ What works
 | Sensors | accelerometer (screen rotation), ambient light, proximity and compass through the BCM4775 sensor hub, through suspend and resume |
 | Cameras | rear wide S5K2L4 with AK7375 autofocus, rear ultra-wide S5K3P9, front S5K3J1, through a new CSIS/write-DMA driver and libcamera's software ISP (tuning in `mobian/camera/`); the wide camera's full-size modes are off for now, so its photos are cut from 2016x1134 |
 | Video | MFC hardware decode: H.264, HEVC, VP9; playback carries on through an s2idle; seeking keeps the queued frames |
-| DisplayPort | USB-C DP alt mode to HDMI docks: 1080p60/120 with audio, a second CRTC on DECON2, HDMI CEC through docks that tunnel it |
+| DisplayPort | USB-C DP alt mode to HDMI docks: 1080p60/120 with audio, a second CRTC on DECON2, HDMI CEC through docks that tunnel it; the link is trained again when a dock drops it |
 | USB | device mode (networking), host mode with hubs, USB 3 SuperSpeed through docks, Type-C orientation from the MAX77705 |
 | Battery | MAX77705 charger and fuel gauge; Qi wireless charging at 5 V through the charger's WCIN input; on a 0.5 A USB port it shows as charging, as Android does; without USB PD the input limit follows the Type-C current and BC1.2 detection (up to 1.8 A), as stock does |
 | Suspend | the phone sleeps (s2idle) a few seconds after the screen goes off, whenever nothing needs it awake (`s10e-sleepd`); calls, SMS, Wi-Fi, the power key, a double tap and the charger wake it. Kernel timers stop while it sleeps (a WFI idle state for suspend to idle). About 200 mA asleep with Wi-Fi associated. The SoC's own sleep state is in the kernel but not used yet (below) |
@@ -66,6 +86,13 @@ the SoC's own sleep state (s2idle keeps the SoC's rails up, so the phone still d
 from Android's standby), CPU idle states beyond WFI (C2 hangs the SoC), the display link's power-down in the
 AOD (Samsung's DOZE_SUSPEND), MFC encode, fast (10 V) wireless charging and Wireless PowerShare. The charger's BC1.2
 limits are checked on a PC port only.
+
+Known issues
+============
+
+* One kernel panic in a resume from s2idle so far (2026-11-28): "stack-protector: Kernel stack is corrupted in:
+  __schedule" on a big core, right after userspace was thawed; `panic=10` restarted the phone. The cause is not
+  known yet.
 
 Installing it
 =============
@@ -91,7 +118,7 @@ make ARCH=arm64 LLVM=1 LOCALVERSION= olddefconfig      # starting from mobian/ke
 make ARCH=arm64 LLVM=1 LOCALVERSION= Image modules
 ```
 
-The kernel release is `7.2.15-s10e`. Pass `LOCALVERSION=` to every make, or it gains a `+`.
+The kernel release is `7.2.15-s10e-2`. Pass `LOCALVERSION=` to every make, or it gains a `+`.
 
 Changes for the Galaxy S10e
 ===========================
@@ -101,9 +128,10 @@ On top of chiffathefox's Exynos 9820 tree (clocks, pinctrl, UFS, ACPM, the PMIC,
 * **Display:** `drivers/gpu/drm/tiny/exynos9820-decon-kms.c` keeps the bootloader's DECON/DSIM setup and
   turns it into a real KMS device; `panel-samsung-s6e3fa7-beyond0.c`, which also loads the panel's mDNIe
   colour tables (Samsung's "Natural" mode: the bootloader leaves a violet-tinted one); simpledrm reports a DSI connector
-  so Phosh treats the panel as built-in. Panel self-refresh (`exynos9820-decon-kms.psr`, on by default): the TE
+  so the shell treats the panel as built-in. Panel self-refresh (`exynos9820-decon-kms.psr`, on by default): the TE
   trigger starts a frame only when the picture has changed, so a still screen or the AOD clock costs no frames
-  between updates.
+  between updates. A frame watchdog brings the picture back after a stall, and the panel's state is read back
+  over DSI after each change of low power mode (see "New in this version").
 * **Always On Display:** the panel driver's `lpm` (sysfs: 0, or 2, 10, 30 or 60 nit) puts the S6E3FA7 in Samsung's
   HLPM, where it refreshes from its own memory at a low rate and voltage; `self_clock` (`analog X Y UTCOFF [12|24]`,
   `off`, `reload`) starts the panel's own analog clock there: it draws hour and minute hands over its frame memory and
@@ -131,7 +159,10 @@ On top of chiffathefox's Exynos 9820 tree (clocks, pinctrl, UFS, ACPM, the PMIC,
   answers ARP and ND) and sends the access point a keepalive every 30 s. For that suspend the radio goes to
   strict power save (PM_MAX), as the WOWL path already did, and back to its earlier mode on resume. The PCIe
   driver can be unloaded: it had no remove, and the root port stayed on the bus unmapped.
-* **Bluetooth:** CMU_PERIC1 clocks for UART_BT, the USI wrapper, hci_bcm power sequencing.
+* **Bluetooth:** CMU_PERIC1 clocks for UART_BT, the USI wrapper, hci_bcm power sequencing. hci_bcm sets
+  `HCI_UART_NO_SUSPEND_NOTIFIER` for the BCM4375 when it has its host-wake interrupt, as hci_h5 does, so the
+  Bluetooth core no longer disconnects every link and pauses scanning before a system sleep. Built and loaded on
+  the phone; that a link survives the phone's sleep is not yet verified.
 * **Sound:** `sound/soc/samsung/exynos9820-abox.c` drives ABOX's DMA and routing directly for media,
   and loads its DSP firmware (calliope) for the voice path of calls; `s10e_madera.c` machine driver; CS35L41 changes for the S10e amps.
   For a GSM gateway, two more PCMs work during a call: "Call Downlink" (`hw:0,2`, capture: the far end's voice
@@ -215,6 +246,11 @@ On top of chiffathefox's Exynos 9820 tree (clocks, pinctrl, UFS, ACPM, the PMIC,
   the hub again, holding the phone awake meanwhile. That recovery now starts as soon as a resume's first
   transfer fails: it used to wait for more errors, a transfer that worked in between cleared the count, and
   the thread then polled without end with a wakeup source held, so the phone never slept and ran hot.
+  The hub's GNSS engine is a misc device, `/dev/bcm4775-gnss`: one record per read() or write(),
+  [RPC id][payload], with RPC 28 (GNSS on and off) and 30 going to the chip and 31 coming back; one opener at a
+  time, and closing it with GNSS on switches GNSS off. On the phone the device node is there, and the
+  accelerometer, light, proximity and compass all still reach iio-sensor-proxy. A position fix needs a GNSS host
+  engine that is not part of this tree, and none is claimed here.
 * **USB:** `drivers/usb/typec/max77705.c` (Type-C port and orientation); the USB 3 DRD PHY for the
   Exynos 9820 with orientation-aware lane setup; dwc3 quirks stock sets in GUSB3PIPECTL (elastic buffer
   mode, U-state exit in P1-P3, failed U1/U2 exit to Recovery).
@@ -268,8 +304,9 @@ mobian/
 =======
 
 The userspace half: U-Boot's boot menu and the S10e device tree, the initramfs init, the kernel config,
-the services and configuration the hardware needs on Mobian, the sleep daemon, the recovery zip, the camera
-stack, and the Neo launcher and apps the image ships. See `mobian/README.md`.
+the services and configuration the hardware needs on Debian with Mobian's repository, the sleep daemon, the
+camera stack, and the recovery zip, Neo launcher and apps of the Phosh image the phone ran before VibeOS. See
+`mobian/README.md`.
 
 `mobian/` is as it was in the 7.2.13 release (2026-11-03), apart from `kernel.config`, which is now the 7.2.15
 configuration the phone runs (it has `CONFIG_EXYNOS9820_SLEEP` and the flash LED driver). Its device tree

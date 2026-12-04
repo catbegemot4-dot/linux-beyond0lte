@@ -2,12 +2,15 @@ Mobian on the Galaxy S10e (beyond0lte, SM-G970F)
 ===============================================
 
 The userspace half of running this kernel on the phone: the boot loader, the initramfs, the services and
-configuration the hardware needs on Mobian (Debian trixie with Mobian's repository, Phosh), the daemon that
-puts the phone to sleep, the recovery zip that installs it, the camera stack, and the Neo launcher and apps
-the image ships.
+configuration the hardware needs on Debian with Mobian's repository, the daemon that puts the phone to sleep,
+the camera stack, and the recovery zip, Neo launcher and apps of the Phosh image the phone ran before VibeOS.
+[VibeOS](https://github.com/pulpoff/vibeos) does not use Phosh and builds its own images.
 The kernel is the rest of this repository; see the top-level README.md.
 
-`rootfs/` mirrors where each file goes on the phone.
+`rootfs/` mirrors where each file goes on the phone. The build scripts take their folders from the environment:
+`S10E` (the work directory, with `src/`, `kit/`, `backup/` and `out/`), `GTS4LV` (the Tab S5e's, whose
+Debian packages and `kit/tools/` the debug recovery reuses), `ZIPSRC` (the folder with LineageOS's
+`update-binary`) and `AUTHORIZED_KEYS` (the public key the debug recovery lets in as root).
 
 U-Boot (`uboot/`)
 =================
@@ -15,6 +18,8 @@ U-Boot (`uboot/`)
 Built from [chiffathefox/u-boot](https://github.com/chiffathefox/u-boot) (branch exynos9820) with
 `u-boot-s10e.patch` applied. The patch adds `exynos9820-beyond0lte.dts` (copied here too, with the
 dtsi files it changes) and the boot environment `exynos-mobile.env`.
+With `exynos9820_defconfig`, the patch on exynos9820 at `dec4927b4ad5` builds the U-Boot VibeOS 0.1.4.3 and 0.1.5
+ship, and the DTB in it byte for byte.
 
 * The DTB U-Boot is built with is the one Linux gets (`booti ... ${fdtcontroladdr}`). Besides the hardware it
   has the SoC watchdog, ramoops inside stock's debug-snapshot area (a watchdog reset keeps it), and the USB PHY's
@@ -31,9 +36,12 @@ initramfs (`initramfs/init`)
 ============================
 
 Brings up the USB gadget (NCM + RNDIS, fixed MACs), finds the root by `s10e.root=PARTLABEL=linux`, grows
-its file system to the partition, and switches to it. A failed boot leaves `/var/lib/s10e/boot-attempt`
-behind (`s10e-boot-ok.service` clears it on success), and the next boot stops in the rescue shell. Only the
-rescue shell (U-Boot menu, or after a failed boot) starts telnet and ssh on 172.16.42.1, over USB only; a
+its file system to the partition, and switches to it. Nothing stops that boot but U-Boot's rescue entry
+(`s10e.stay`) or a root that cannot be started at all: no partition named linux, a file system that mounts
+neither after `e2fsck -fy` nor read-only, no systemd on it. A boot that died before multi-user (a flat
+battery) leaves `/var/lib/s10e/boot-attempt` behind (`s10e-boot-ok.service` clears it on success); the next
+boot only logs it. A root that does not mount gets `e2fsck -fy`, then a read-only mount. Only the rescue
+shell (U-Boot menu, or a root that cannot be started) starts telnet and ssh on 172.16.42.1, over USB only; a
 normal boot opens nothing. `uboot/build.sh` packs it with busybox and dropbear (`RAW=initramfs.cpio.gz`);
 an ssh key for the rescue shell can be added with `$AUTHORIZED_KEYS`, the release has none. The script was written for one build machine and its
 paths are absolute: adjust them before using it elsewhere.
@@ -41,7 +49,7 @@ paths are absolute: adjust them before using it elsewhere.
 Kernel
 ======
 
-`kernel.config` is the configuration the phone runs. Modules install to `/lib/modules/7.2.15-s10e`.
+`kernel.config` is the configuration the phone runs. Modules install to `/lib/modules/7.2.15-s10e-2`.
 
 Services and configuration
 ==========================
@@ -56,7 +64,8 @@ Services and configuration
 | `s10e-bt-addr(.service)` | Sets the Bluetooth address from the `efs` partition's `bt_addr`. |
 | `s10e-usb-net.service`, `s10e-usb-watch(.service)`, `s10e-usb-reconnect` | usb0 networking (172.16.42.1), and the gadget rebound after the port was in host mode. |
 | `s10e-cpuinfo(.service)` | **Disabled, do not enable.** Bind-mounted a `/proc/cpuinfo` with a `model name` for GNOME Settings, but any mount over a `/proc` file stops bubblewrap sandboxes (WebKitGTK, glycin, Flatpak) from mounting `/proc`. |
-| `s10e-boot-ok.service` | Clears the boot-attempt marker the initramfs sets. |
+| `*.service.d/boot-not-held.conf` | Start timeouts (5, 2 and 1 min) for `s10e-firstboot`, `s10e-gpu-load` and `s10e-touch-bind`: oneshots ordered before the display manager wait for ever by default, so a hang in one kept the GUI from starting. |
+| `s10e-boot-ok.service` | Clears the boot-attempt marker the initramfs sets; one left behind is only logged by the next boot. |
 | `s10e-tone` | The codec's tone generator on the 3.5 mm jack, for testing. |
 | `61-s10e-sensors.rules` | Mount matrix for the hub's accelerometer (it reports X and Y in Android's sign) and the proximity near level. |
 | `ucm2/conf.d/S10e` | ALSA UCM for the speaker and microphone. |
@@ -72,6 +81,7 @@ Services and configuration
 | `brcmfmac-hostwake.conf` | `host_wake=gpa0:7`: the Wi-Fi dongle's out-of-band wake line, so Wi-Fi stays associated through a sleep and a unicast frame wakes the phone. |
 | `90-s10e-watchdog.conf`, `90-s10e-watchdog.rules` | systemd feeds the SoC watchdog (`/dev/watchdog-s10e`: softdog races it for `watchdog0`) with a 60 s timeout; a stalled SoC resets by itself. |
 | `s10e-arm-reset(.service)` | Points S-Boot at the recovery partition (U-Boot) for a reset the kernel does not announce (watchdog, panic): without it such a reset boots LineageOS. |
+| `s10e-wifi-revive(.service)` | Wi-Fi back when its chip drops off PCIe (a brown-out at low battery): on brcmfmac's "the device is gone", or 3 control command timeouts within 30 s (a dead chip that sends no interrupt), it reloads the PCIe controller and brcmfmac the way the screen-off sleep does (`s10e-minimal`), under the same lock, never during a call, at most 3 times in 10 min. |
 | `60-hang-panic.conf`, `61-s10e-hang.conf`, `s10e-persistent.conf` | A hung task, soft or hard lockup panics and reboots after 10 s, with the trace in pstore (systemd-pstore keeps it in `/var/lib/systemd/pstore`); a persistent journal. |
 | `62-s10e-wake-gesture.rules`, `63-s10e-panel-aod.rules` | Give the user's session the touchscreen's `wake_gesture` (double tap to wake) and the panel's `lpm` and `self_clock` (the AOD on the panel's own clock). |
 | `s10e-input` | Synthetic taps and swipes on the touchscreen, for testing. |
@@ -129,6 +139,8 @@ Cameras (`camera/`)
 Launcher and apps (`apps/`)
 ===========================
 
+From the Phosh image the phone ran before VibeOS; VibeOS ships neither Phosh nor these apps.
+
 * `neo-launcher/`: the Neo home screen for Phosh (`c/` is the C/GTK 3 launcher the image runs; `src/` is
   the older GJS one), with its schema, icon packs and parallax wallpaper support.
 * `neo-settings/`: Neo Settings, a GTK 4 settings app. `neo-weather/`: the weather app and widget.
@@ -143,6 +155,11 @@ Out-of-tree modules (`modules/`)
 
 * `s10e-panel-bl`: panel brightness (AOR) over the DSIM command FIFO, as `/sys/class/backlight/s10e-panel`.
 * `s10e-aud-probe`: a register probe for the audio block, for debugging.
+* `s10e-dp-audio`: sound to a TV through a USB-C dock, a test module: the DisplayPort controller's audio, fed by
+  PDMA0, as the ALSA card "S10eHDMI" with an "HDMI Jack". PDMA0 is not in U-Boot's device tree, so the module
+  carries it as an overlay: `build.sh` compiles `dp-audio.dtso` into `dp-audio-dtbo.h` and builds the module.
+* `s10e-mif-sleep`: the DRAM controller (MIF) at its lowest level while the phone sleeps (`sleep_mhz`, 421 by
+  default), its old rate back on resume.
 
 Build against the kernel with `make -C <build> M=$PWD LOCALVERSION=`.
 
