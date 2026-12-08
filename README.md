@@ -289,6 +289,21 @@ On top of chiffathefox's Exynos 9820 tree (clocks, pinctrl, UFS, ACPM, the PMIC,
   until the cable is pulled: stock does this on each AICL interrupt. S2MPS19 RTC
   and 32 kHz clock over ACPM; Exynos 9820 PMU and power domains.
 
+Credits
+=======
+
+Fixes suggested by people who run this kernel on their own S10e:
+
+- **carbomb** (XDA forums), 2026-12-08: the earlier CPU and GPU thermal trip points in
+  `mobian/uboot/exynos9820-tmu.dtsi` (throttling from 62-70 C instead of 80-85 C, the big cores' 520 MHz cap
+  at 80 C instead of 96 C; their values, except big_mitigate 70 and big_hotplug 80 instead of 65 and 72), and a
+  lead for the C2 idle states: the PMU sequencer's regulator duration timers, which S-Boot leaves at 0. Their
+  third point, the audio codec and amplifier reset pins kept through the SoC's sleep, was already in this
+  device tree.
+- **regnar.black** (XDA forums), 2026-12-08: the charger's status, which read "Charging" while charging was
+  disabled, and a second guard for the sensor hub's idle work when the hub is unbound. The use-after-free
+  that guard is for had already been closed here.
+
 Firmware
 ========
 
