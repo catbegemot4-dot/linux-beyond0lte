@@ -294,7 +294,7 @@ Credits
 
 Fixes suggested by people who run this kernel on their own S10e:
 
-- **carbomb** (XDA forums), 2026-12-08: the earlier CPU and GPU thermal trip points in
+- **catbomb** (XDA forums), 2026-12-08: the earlier CPU and GPU thermal trip points in
   `mobian/uboot/exynos9820-tmu.dtsi` (throttling from 62-70 C instead of 80-85 C, the big cores' 520 MHz cap
   at 80 C instead of 96 C; their values, except big_mitigate 70 and big_hotplug 80 instead of 65 and 72), and a
   lead for the C2 idle states: the PMU sequencer's regulator duration timers, which S-Boot leaves at 0. Their
