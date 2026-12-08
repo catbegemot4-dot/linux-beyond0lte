@@ -2254,7 +2254,7 @@ static void shub_remove(struct spi_device *spi)
 	spin_unlock(&h->q_lock);
 	kthread_stop(h->thread);
 	cancel_work_sync(&h->compass_work);
-	cancel_delayed_work_sync(&h->idle_work);
+	disable_delayed_work_sync(&h->idle_work);
 	gpiod_set_value(h->mcu_req, 0);
 	gpiod_set_value(h->pwr_en, 0);
 	regulator_disable(h->vdd);
